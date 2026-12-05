@@ -184,6 +184,8 @@ public:
 
     // Setup: designs the strings, the body and the room. Not real-time.
     void prepare(double sampleRate);
+    // Reuse a sibling preset's room calibration at the same engine rate.
+    void prepare(double sampleRate, const AculyreEngine* prepared);
     void setInstrument(const InstrumentSpec& instrument);
     void reset() noexcept;
 

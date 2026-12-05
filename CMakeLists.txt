@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Aculyre VERSION 0.13.17 LANGUAGES CXX)
+project(Aculyre VERSION 0.13.18 LANGUAGES CXX)
 
 # An experimental prototype: the DSP and its Performer, no plug-in yet.
 option(BUILD_TESTING "Build the tests" ON)
@@ -28,6 +28,10 @@ if(ACULYRE_ENABLE_SANITIZERS)
                         -fno-sanitize-recover=all -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
+
+# Direct engine builds (including diagnostic and test targets) use the same pinned DSP headers.
+add_subdirectory(External/ProtocodusDSP)
+link_libraries(Protocodus::DSP)
 
 add_library(AculyreDSP STATIC Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp)
 target_include_directories(AculyreDSP PUBLIC Source/DSP)

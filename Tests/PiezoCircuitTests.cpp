@@ -4,6 +4,7 @@
 // physical volts/headroom, nonlinear harmonics, aliasing, overload recovery,
 // exact silence, reset and the seven-sample observation latency.
 #include "DSP/PiezoCircuit.h"
+#include "../External/ProtocodusDSP/Tests/PiezoPreampTestAccess.h"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +28,8 @@ namespace aculyre
 {
 struct PiezoCircuitTestAccess
 {
-    using Design = PiezoCircuit::Design;
+    using Shared = protocodus::dsp::circuits::PiezoPreampTestAccess;
+    using Design = protocodus::dsp::circuits::PiezoPreamp::Design;
     // One element-force sample; DI volts after the seven-sample latency.
     static double volts(PiezoCircuit& engine, double newtons)
     {
@@ -35,21 +37,13 @@ struct PiezoCircuitTestAccess
         return engine.outputVolts();
     }
     static double chain(PiezoCircuit& engine, double force) { return engine.process(force); }
-    // C3's, C4's and C5's voltages (C4 and C5 seven samples back, with the
-    // output) and U1B's clipped output seven samples back.
     static std::array<double, 4> slowStates(const PiezoCircuit& engine)
     {
-        return { engine.piezoC3_, engine.piezoC4_, engine.piezoC5_, engine.piezoLastStage_ };
+        return Shared::SlowStates(engine.preamp_);
     }
     static std::vector<double> state(const PiezoCircuit& engine)
     {
-        std::vector<double> all { engine.piezoFrontW_, engine.piezoFrontC2_,
-            engine.piezoLastOpen_, engine.piezoLastClamp_, engine.piezoC3_,
-            engine.piezoC4_, engine.piezoC5_, engine.piezoLastBuffer_,
-            engine.piezoLastStage_, engine.piezoOutputVolts_ };
-        all.insert(all.end(), engine.piezoDrive_.begin(), engine.piezoDrive_.end());
-        all.insert(all.end(), engine.piezoStage_.begin(), engine.piezoStage_.end());
-        return all;
+        return Shared::States(engine.preamp_);
     }
 };
 } // namespace aculyre

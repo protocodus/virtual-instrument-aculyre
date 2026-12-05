@@ -1334,7 +1334,7 @@ Rack-like build and 6.6-6.7% natively on that development machine
 
 ## Build
 
-The build requires read access to the private `protocodus/dsp-shared-lib` submodule. CI uses the `DSP_SUBMODULES_READ_TOKEN` Actions secret with read-only Contents permission for this repository and the DSP library.
+The build uses the pinned `protocodus/dsp-shared-lib` submodule.
 
 ```sh
 git submodule update --init --recursive

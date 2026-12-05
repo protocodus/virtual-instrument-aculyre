@@ -24,7 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
           persist-credentials: false
           submodules: recursive
 
@@ -86,7 +85,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
           persist-credentials: false
           submodules: recursive
 
@@ -108,7 +106,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
           persist-credentials: false
           submodules: recursive
 
@@ -140,7 +137,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
           persist-credentials: false
           submodules: recursive
 

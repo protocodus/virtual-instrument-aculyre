@@ -53,7 +53,7 @@ reference recording below, dry.
 
 ## Version history
 
-- **0.13.18** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms.
+- **0.13.18** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms. The Gut Lyre pickup gains 0.10 dB to keep its factory level within 1 dB of the microphones.
 
 - **0.13.17** (2026-11-23): the piezo's thump is half as loud (owner: "lower
   the new bass-y thump by 50%"). The strip hears half of each pluck's held

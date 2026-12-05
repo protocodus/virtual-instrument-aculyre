@@ -1189,9 +1189,9 @@ int main()
         check(std::abs(db) < 2.5, "at 1x the top octave stays within 2.5 dB of 4x");
     }
 
-    // The room's first reflection follows the sound by 7.3 ms at every engine
-    // rate. At 176.4 and 192 kHz (4x on a 44.1 or 48 kHz host) its taps once
-    // wrapped around too short a line and arrived after 0.6 to 2.5 ms.
+    // The floor image arrives 4.65 ms after the direct path. On this pluck
+    // the wet/dry difference crosses 1e-6 at about 5 ms. At high rates too
+    // short a delay line previously wrapped the first return to 0.6–2.5 ms.
     for (double rate : { 48000.0, 176400.0, 192000.0 })
     {
         std::array<std::vector<float>, 2> left;
@@ -1213,13 +1213,20 @@ int main()
                                 std::min(64, total - position));
         }
         std::size_t onset = 0, reflection = 0;
-        while (left[0][onset] == 0.0f)
+        const auto size = left[0].size();
+        while (onset < size && left[0][onset] == 0.0f)
             ++onset;
-        while (std::abs(left[1][reflection] - left[0][reflection]) < 1e-6f)
+        while (reflection < size && std::abs(left[1][reflection] - left[0][reflection]) < 1e-6f)
             ++reflection;
-        const double milliseconds = 1000.0 * static_cast<double>(reflection - onset) / rate;
+        if (onset == size || reflection == size)
+        {
+            check(false, "both the dry pluck and its room reflection must arrive");
+            continue;
+        }
+        const double milliseconds = 1000.0 * (static_cast<double>(reflection) - static_cast<double>(onset)) / rate;
         std::printf("room at %.1f kHz: first reflection %.2f ms after the sound\n", rate / 1000.0, milliseconds);
-        check(milliseconds > 7.0, "the room's first reflection keeps its time at every engine rate");
+        check(milliseconds >= 4.8 && milliseconds <= 5.2,
+              "the floor reflection crosses the pluck threshold near 5 ms at every engine rate");
     }
 
     // Level, as Reason's VU meter reads it: the RMS over 300 ms, 0 VU at

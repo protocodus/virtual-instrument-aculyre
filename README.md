@@ -53,6 +53,8 @@ reference recording below, dry.
 
 ## Version history
 
+- **0.13.18** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms.
+
 - **0.13.17** (2026-11-23): the piezo's thump is half as loud (owner: "lower
   the new bass-y thump by 50%"). The strip hears half of each pluck's held
   force come off; the other half is pressed back on it as the wave reaches
@@ -875,10 +877,7 @@ its velocity, k (1 - z^-1)/(1 + z^-1), so the tails the transform compresses
 toward Nyquist keep their acceleration. The transform also narrows each
 mode's band near Nyquist, by sin(2x)/2x at x = w/2fs (2 dB of a 12 kHz
 mode's energy at 48 kHz), so each mode's radiation is scaled to give back
-the energy its continuous design has below Nyquist. A small feedback-delay room follows: six early reflections, then an
-eight-line network fed through Dattorro's four input diffusers, so its tail
-is dense from about 70 ms, as a room's is, rather than a train of separate
-echoes for its first 300 ms.
+the energy its continuous design has below Nyquist. A spaced cardioid pair receives ten fractional-delay image reflections. Four allpasses diffuse the input to an eight-line feedback network. The room's low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds.
 
 **Piezo.** A pickup strip under the bridge bar presses with the bar's whole
 force on the top, so it hears the bar's heave and not its rock, and it hears no

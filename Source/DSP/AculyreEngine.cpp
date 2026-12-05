@@ -1,5 +1,5 @@
 #include "AculyreEngine.h"
-#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "FingerContact.h"
 #include "DspMath.h"
 #include "PluckRelease.h"
@@ -2172,7 +2172,7 @@ struct AculyreEngine::State
     ModeBank bank {};
     LoopFilters filters {};
     PiezoCircuit piezoCircuit {};
-    protocodus::dsp::reverbs::HouseholderRoom room {};
+    protocodus::dsp::reverbs::LongCaptureRoom room {};
     Random random {};
     PluckReport lastPluck {};
 
@@ -2248,9 +2248,14 @@ AculyreEngine::~AculyreEngine() = default;
 
 void AculyreEngine::prepare(double sampleRate)
 {
+    prepare(sampleRate, nullptr);
+}
+
+void AculyreEngine::prepare(double sampleRate, const AculyreEngine* prepared)
+{
     sampleRate_ = std::isfinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= 192000.0
         ? sampleRate : 48000.0;
-    state_->room.Prepare(sampleRate_);
+    state_->room.Prepare(sampleRate_, prepared ? &prepared->state_->room : nullptr);
 #if defined(ACULYRE_HAS_FUSED_KERNELS)
     state_->fusedProcess = instrumentCpu::hasAvx2Fma();
 #endif

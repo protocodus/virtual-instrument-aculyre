@@ -48,7 +48,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     {
         AculyreEngine& engine = *engines_[static_cast<std::size_t>(index)];
         const bool hadInstrument = engine.stringCount() > 0;
-        engine.prepare(sampleRate * factor_);
+        engine.prepare(sampleRate * factor_, index > 0 ? engines_[0].get() : nullptr);
         if (!hadInstrument)
             engine.setInstrument(*presets[static_cast<std::size_t>(index)]);
         engine.setControls(controls_);

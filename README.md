@@ -1335,6 +1335,8 @@ Rack-like build and 6.6-6.7% natively on that development machine
 
 ## Build
 
+The build requires read access to the private `protocodus/dsp-shared-lib` submodule. CI uses the `DSP_SUBMODULES_READ_TOKEN` Actions secret with read-only Contents permission for this repository and the DSP library.
+
 ```sh
 git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

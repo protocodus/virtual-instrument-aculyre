@@ -17,7 +17,7 @@ deliverables and are never committed.
 ```sh
 # from the repository root, into a work directory <w> beside an assets directory <w>/../assets
 python3 Tools/promo/repertoire.py <w>/out > <w>/parts.tsv    # <part>.mid, tab, its patch
-g++ -std=c++17 -O3 -DNDEBUG Tools/promo/SongRender.cpp Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp -o <w>/SongRender
+g++ -std=c++17 -O3 -DNDEBUG -IExternal/ProtocodusDSP/Source Tools/promo/SongRender.cpp Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp -o <w>/SongRender
 cd <w>
 while IFS=$'\t' read mid patch; do ./SongRender "$patch" $mid ${mid%.mid}.wav ${mid%.mid}.csv --oversampling 4; done < parts.tsv
 python3 <repo>/Tools/promo/promo_audio.py promo     # and short-minuet, short-kesh, short-butterfly

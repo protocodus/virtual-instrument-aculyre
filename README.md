@@ -1336,6 +1336,7 @@ Rack-like build and 6.6-6.7% natively on that development machine
 ## Build
 
 ```sh
+git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ctest --test-dir build -L '^unit$' --output-on-failure

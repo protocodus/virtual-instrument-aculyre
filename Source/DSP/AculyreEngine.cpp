@@ -1,4 +1,5 @@
 #include "AculyreEngine.h"
+#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "FingerContact.h"
 #include "DspMath.h"
 #include "PluckRelease.h"
@@ -1804,202 +1805,6 @@ struct Random
     }
 };
 
-// A small room around the microphones: early reflections and an eight-line
-// feedback delay network (Householder feedback, one-pole loss per line set
-// for a 1.1 s low and 0.45 s high reverberation time). Authored, like any
-// room: it is the space the demos are heard in, not part of the instrument.
-// What enters the network is first smeared by four allpasses, Dattorro's
-// input diffusers (JAES 45(9) 1997, Fig. 1: 142, 107, 379 and 277 samples
-// at 29.761 kHz, gains 0.75 and 0.625). A real room's reflections are dense
-// within tens of milliseconds; fed a pluck directly, the network's tail
-// stayed a train of separate echoes, its normalized echo density (Abel and
-// Huang, AES 121, 2006; 1 for a dense tail) 0.10 at 50 ms and 0.35 at
-// 100 ms, reaching 1 only after 300 ms. Diffused, it is 0.7 at 50 ms and 1
-// from 70 ms, with the same decay and spectrum.
-struct Room
-{
-    static constexpr int lineCount = 8;
-    static constexpr int capacity = 16384;
-    // A power of two above the longest early tap, the right channel's 31.7 ms,
-    // at the Performer's highest engine rate, 192 kHz.
-    static constexpr int earlyCapacity = 8192;
-    std::array<std::array<float, capacity>, lineCount> lines {};
-    std::array<int, lineCount> lengths {};
-    int position { 0 };
-    std::array<double, lineCount> gains {};
-    std::array<double, lineCount> poles {};
-    std::array<double, lineCount> filterStates {};
-    std::array<float, earlyCapacity> early {};
-    int earlyPosition { 0 };
-    std::array<int, 6> earlyTapsLeft {}, earlyTapsRight {};
-    std::array<double, 6> earlyGainsLeft {}, earlyGainsRight {};
-    int predelay { 0 };
-    static constexpr int diffuserCount = 4;
-    // A power of two above the longest diffuser, 12.7 ms, at 192 kHz.
-    static constexpr int diffuserCapacity = 4096;
-    std::array<std::array<float, diffuserCapacity>, diffuserCount> diffusers {};
-    std::array<int, diffuserCount> diffuserLengths {};
-    int diffuserPosition { 0 };
-
-    void prepare(double sampleRate) noexcept
-    {
-        constexpr double diffuserMs[diffuserCount] { 4.771, 3.595, 12.735, 9.307 };
-        for (int index = 0; index < diffuserCount; ++index)
-            diffuserLengths[static_cast<std::size_t>(index)]
-                = static_cast<int>(std::lround(diffuserMs[index] * 1.0e-3 * sampleRate));
-        constexpr double milliseconds[lineCount] { 23.1, 29.7, 34.3, 39.9, 44.3, 51.7, 57.1, 63.7 };
-        constexpr double lowT60 = 1.1;
-        constexpr double highT60 = 0.45;
-        constexpr double highHz = 4000.0;
-        for (int index = 0; index < lineCount; ++index)
-        {
-            lengths[static_cast<std::size_t>(index)] = std::min(capacity - 1,
-                static_cast<int>(std::lround(milliseconds[index] * 1.0e-3 * sampleRate)));
-            const double length = lengths[static_cast<std::size_t>(index)];
-            const double low = std::pow(10.0, -3.0 * length / (sampleRate * lowT60));
-            const double high = std::pow(10.0, -3.0 * length / (sampleRate * highT60));
-            const double ratio = high / low;
-            const double omega = 2.0 * pi * highHz / sampleRate;
-            double lower = 0.0, upper = 0.999;
-            for (int iteration = 0; iteration < 60; ++iteration)
-            {
-                const double pole = 0.5 * (lower + upper);
-                const double magnitude = (1.0 - pole)
-                    / std::sqrt(1.0 - 2.0 * pole * std::cos(omega) + pole * pole);
-                if (magnitude > ratio)
-                    lower = pole;
-                else
-                    upper = pole;
-            }
-            gains[static_cast<std::size_t>(index)] = low;
-            poles[static_cast<std::size_t>(index)] = 0.5 * (lower + upper);
-        }
-        constexpr double earlyMs[6] { 7.3, 11.9, 14.6, 19.2, 23.8, 27.1 };
-        constexpr double earlyGain[6] { 0.42, -0.33, 0.29, -0.24, 0.2, -0.16 };
-        for (int index = 0; index < 6; ++index)
-        {
-            earlyTapsLeft[static_cast<std::size_t>(index)] = static_cast<int>(earlyMs[index] * 1.0e-3 * sampleRate);
-            earlyTapsRight[static_cast<std::size_t>(index)] = static_cast<int>((earlyMs[index] * 1.13 + 1.1) * 1.0e-3 * sampleRate);
-            earlyGainsLeft[static_cast<std::size_t>(index)] = earlyGain[index];
-            earlyGainsRight[static_cast<std::size_t>(index)] = -earlyGain[5 - index];
-        }
-        predelay = static_cast<int>(9.0e-3 * sampleRate);
-        // reset() clears only what the new delays read.
-        for (auto& line : lines)
-            line.fill(0.0f);
-        early.fill(0.0f);
-        for (auto& diffuser : diffusers)
-            diffuser.fill(0.0f);
-        reset();
-    }
-    // Back to position 0, as prepare() leaves the room. A ring is read only
-    // its own delay behind where it is written, so only that much before 0
-    // is cleared: the whole 0.6 MB took a share of every reset and sleep.
-    void reset() noexcept
-    {
-        const auto clearBefore = [] (float* ring, int capacity, int delay) noexcept
-        {
-            std::fill(ring + capacity - std::clamp(delay, 0, capacity), ring + capacity, 0.0f);
-        };
-        for (std::size_t index = 0; index < lineCount; ++index)
-            clearBefore(lines[index].data(), capacity, lengths[index]);
-        position = 0;
-        filterStates.fill(0.0);
-        int earlyReach = predelay;
-        for (std::size_t tap = 0; tap < earlyTapsLeft.size(); ++tap)
-            earlyReach = std::max({ earlyReach, earlyTapsLeft[tap], earlyTapsRight[tap] });
-        clearBefore(early.data(), earlyCapacity, earlyReach);
-        earlyPosition = 0;
-        for (std::size_t index = 0; index < diffuserCount; ++index)
-            clearBefore(diffusers[index].data(), diffuserCapacity, diffuserLengths[index]);
-        diffuserPosition = 0;
-    }
-    void process(double input, double& left, double& right) noexcept
-    {
-        early[static_cast<std::size_t>(earlyPosition)] = static_cast<float>(input);
-        const auto earlyAt = [&] (int delay)
-        {
-            return static_cast<double>(early[static_cast<std::size_t>(
-                (earlyPosition - delay) & (earlyCapacity - 1))]);
-        };
-        double earlyLeft = 0.0, earlyRight = 0.0;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t tap = 0; tap < 6; ++tap)
-        {
-            earlyLeft += earlyGainsLeft[tap] * earlyAt(earlyTapsLeft[tap]);
-            earlyRight += earlyGainsRight[tap] * earlyAt(earlyTapsRight[tap]);
-        }
-        double delayed = earlyAt(predelay);
-        earlyPosition = (earlyPosition + 1) & (earlyCapacity - 1);
-        constexpr double diffuserGains[diffuserCount] { 0.75, 0.75, 0.625, 0.625 };
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < diffuserCount; ++index)
-        {
-            auto& line = diffusers[index];
-            const double past = line[static_cast<std::size_t>(
-                (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
-            const double fed = delayed + diffuserGains[index] * past;
-            line[static_cast<std::size_t>(diffuserPosition)] = static_cast<float>(fed);
-            delayed = past - diffuserGains[index] * fed;
-        }
-        diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
-
-        const int pos = position;
-        alignas(16) std::array<double, lineCount> values;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
-        {
-            const int readPosition = pos - lengths[index];
-            values[index] = lines[index][static_cast<std::size_t>(
-                readPosition & (capacity - 1))];
-        }
-        alignas(16) std::array<double, lineCount> outputs;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; index += 2)
-        {
-            const Pair v = *pairs(&values[index]);
-            const Pair p = *pairs(&poles[index]);
-            const Pair fs = (splat(1.0) - p) * v + p * *pairs(&filterStates[index]);
-            *pairs(&filterStates[index]) = fs;
-            *pairs(&outputs[index]) = *pairs(&gains[index]) * fs;
-        }
-        double sum = 0.0;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
-            sum += outputs[index];
-        const double householder = 2.0 / lineCount * sum;
-        const double inputShare = 0.35 * delayed;
-        const auto writePos = static_cast<std::size_t>(pos);
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
-            lines[index][writePos] = static_cast<float>((outputs[index] - householder) + inputShare);
-        position = (pos + 1) & (capacity - 1);
-        double lateLeft = 0.0, lateRight = 0.0;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
-        {
-            lateLeft += (index & 1u) ? -outputs[index] : outputs[index];
-            lateRight += (index & 2u) ? -outputs[index] : outputs[index];
-        }
-        left = earlyLeft + 0.5 * lateLeft;
-        right = earlyRight + 0.5 * lateRight;
-    }
-};
-
 // Clamped-plate beam factors (Warburton, Proc. IMechE 168 (1954) 371): the
 // G and H of a clamped-clamped mode m in his approximate frequency formula.
 double warburtonG(int m) noexcept { return m == 1 ? 1.506 : m + 0.5; }
@@ -2367,7 +2172,7 @@ struct AculyreEngine::State
     ModeBank bank {};
     LoopFilters filters {};
     PiezoCircuit piezoCircuit {};
-    Room room {};
+    protocodus::dsp::reverbs::HouseholderRoom room {};
     Random random {};
     PluckReport lastPluck {};
 
@@ -2445,7 +2250,7 @@ void AculyreEngine::prepare(double sampleRate)
 {
     sampleRate_ = std::isfinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= 192000.0
         ? sampleRate : 48000.0;
-    state_->room.prepare(sampleRate_);
+    state_->room.Prepare(sampleRate_);
 #if defined(ACULYRE_HAS_FUSED_KERNELS)
     state_->fusedProcess = instrumentCpu::hasAvx2Fma();
 #endif
@@ -3790,7 +3595,7 @@ void AculyreEngine::reset() noexcept
     s.piezoMountZ1 = s.piezoMountZ2 = 0.0;
     s.piezoHeldTarget = s.piezoHeldZ1 = s.piezoHeldZ2 = 0.0;
     s.piezoHeldCount = 0;
-    s.room.reset();
+    s.room.Reset();
     s.sustain = false;
     s.idle = true;
     s.quietSamples = 0;
@@ -4513,7 +4318,7 @@ void AculyreEngine::sleep() noexcept
     s.piezoMountZ1 = s.piezoMountZ2 = 0.0;
     s.piezoHeldTarget = s.piezoHeldZ1 = s.piezoHeldZ2 = 0.0;
     s.piezoHeldCount = 0;
-    s.room.reset();
+    s.room.Reset();
     s.stringsActive = false;
     s.idle = true;
 }
@@ -4843,7 +4648,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         }
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
-        s.room.process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
+        s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
         // The piezo strip under the bar presses with the bar's whole force on
         // the top, so it hears the heave and not the rock; it runs unheard
         // too, for the same reason as the room.

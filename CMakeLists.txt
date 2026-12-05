@@ -29,6 +29,10 @@ if(ACULYRE_ENABLE_SANITIZERS)
     add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
+# Direct engine builds (including diagnostic and test targets) use the same pinned DSP headers.
+add_subdirectory(External/ProtocodusDSP)
+link_libraries(Protocodus::DSP)
+
 add_library(AculyreDSP STATIC Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp)
 target_include_directories(AculyreDSP PUBLIC Source/DSP)
 if(NOT MSVC)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ProtocodusDSP/Math/Builtins.h"
+
 #include <cmath>
 #include <cstdint>
 
@@ -10,42 +12,10 @@
 // standard names. After Respira's DspMath.h.
 namespace aculyre::detail
 {
-#if defined(__clang__) && defined(__has_builtin)
-#if __has_builtin(__builtin_elementwise_sqrt)
-#define ACULYRE_ELEMENTWISE_SQRT 1
-#endif
-#endif
-
-#if defined(ACULYRE_ELEMENTWISE_SQRT)
-// With math errno on, clang still calls the library for __builtin_sqrt.
-inline double squareRoot(double x) noexcept { return __builtin_elementwise_sqrt(x); }
-#elif defined(__GNUC__) || defined(__clang__)
-inline double squareRoot(double x) noexcept { return __builtin_sqrt(x); }
-#else
-inline double squareRoot(double x) noexcept { return std::sqrt(x); }
-#endif
-
-#if defined(__GNUC__) || defined(__clang__)
-inline double magnitude(double x) noexcept { return __builtin_fabs(x); }
-inline bool isFinite(double x) noexcept { return __builtin_isfinite(x); }
-#else
-inline double magnitude(double x) noexcept { return std::fabs(x); }
-inline bool isFinite(double x) noexcept { return std::isfinite(x); }
-#endif
-
-#if defined(__clang__) && defined(__has_builtin)
-#if __has_builtin(__builtin_elementwise_floor)
-#define ACULYRE_ELEMENTWISE_FLOOR 1
-#endif
-#endif
-
-#if defined(ACULYRE_ELEMENTWISE_FLOOR)
-inline double floorValue(double x) noexcept { return __builtin_elementwise_floor(x); }
-#elif defined(__GNUC__) || defined(__clang__)
-inline double floorValue(double x) noexcept { return __builtin_floor(x); }
-#else
-inline double floorValue(double x) noexcept { return std::floor(x); }
-#endif
+inline double squareRoot(double x) noexcept { return protocodus::dsp::math::Sqrt(x); }
+inline double magnitude(double x) noexcept { return protocodus::dsp::math::Abs(x); }
+inline bool isFinite(double x) noexcept { return protocodus::dsp::math::IsFinite(x); }
+inline double floorValue(double x) noexcept { return protocodus::dsp::math::Floor(x); }
 
 // std::lround of a positive value that fits an int.
 inline int nearest(double positive) noexcept { return static_cast<int>(positive + 0.5); }

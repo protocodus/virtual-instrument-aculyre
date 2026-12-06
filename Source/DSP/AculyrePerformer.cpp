@@ -42,7 +42,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     alignmentSamples_ = (factor_ - AculyreEngine::latencySamples % factor_) % factor_;
     alignment_ = {};
     alignmentCursor_ = 0;
-    stage_.Prepare(sampleRate, protocodus::kVuGuard);
+    stage_.Prepare(sampleRate, protocodus::kVuGuard, protocodus::kTruePeakLimiter);
     stageSilence_ = stage_.DelaySamples() + 1;
     for (int index = 0; index < instrumentCount; ++index)
     {

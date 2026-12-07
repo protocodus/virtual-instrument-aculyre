@@ -4,7 +4,6 @@
 #include "Pair.h"
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 
 namespace aculyre::detail

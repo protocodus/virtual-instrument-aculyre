@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 
 namespace aculyre::detail
@@ -15,8 +17,9 @@ inline double releasedStart(double period, double position, double high, double 
         return high;
     const double first = 0.5 * position * period;
     const double second = period - first;
-    return high + (low - high) * (-std::expm1(-(second - first) / tau)) * std::exp(-first / tau)
-                  / (-std::expm1(-period / tau));
+    return high + (low - high) * (-protocodus::dsp::math::Expm1(-(second - first) / tau))
+                  * protocodus::dsp::math::Exp(-first / tau)
+                  / (-protocodus::dsp::math::Expm1(-period / tau));
 }
 
 // Cell integrals of the released triangular displacement's velocity wave.
@@ -35,11 +38,11 @@ int releasedPluck(std::array<double, capacity>& wave, double period, double posi
                   double high, double low, double tau) noexcept
 {
     period = std::clamp(period, 1.0, static_cast<double>(capacity));
-    const int count = static_cast<int>(std::ceil(period));
+    const int count = static_cast<int>(protocodus::dsp::math::Ceil(period));
     const double first = 0.5 * position * period;
     const double second = period - first;
     double state = releasedStart(period, position, high, low, tau);
-    const double fullCell = tau > 0.0 ? -std::expm1(-1.0 / tau) : 1.0;
+    const double fullCell = tau > 0.0 ? -protocodus::dsp::math::Expm1(-1.0 / tau) : 1.0;
     for (int cell = 0; cell < count; ++cell)
     {
         double time = cell;
@@ -54,7 +57,7 @@ int releasedPluck(std::array<double, capacity>& wave, double period, double posi
             const double duration = next - time;
             if (tau > 0.0)
             {
-                const double advance = duration == 1.0 ? fullCell : -std::expm1(-duration / tau);
+                const double advance = duration == 1.0 ? fullCell : -protocodus::dsp::math::Expm1(-duration / tau);
                 integral += target * duration + (state - target) * tau * advance;
                 state += (target - state) * advance;
             }
@@ -83,7 +86,8 @@ inline ReleaseUnloading releaseUnloading(double period, double position, double 
 {
     if (tau <= 0.0)
         return {};
-    return { (high - releasedStart(period, position, high, low, tau)) * tau * (-std::expm1(-1.0 / tau)),
-             std::exp(-1.0 / tau) };
+    return { (high - releasedStart(period, position, high, low, tau)) * tau
+                 * (-protocodus::dsp::math::Expm1(-1.0 / tau)),
+             protocodus::dsp::math::Exp(-1.0 / tau) };
 }
 } // namespace aculyre::detail

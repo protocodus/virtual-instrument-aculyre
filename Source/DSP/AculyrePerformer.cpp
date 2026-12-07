@@ -1,7 +1,10 @@
 #include "AculyrePerformer.h"
 
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
+
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace aculyre
@@ -30,7 +33,7 @@ PlayingControls Performer::defaultControls(int index) noexcept
 
 void Performer::prepare(double sampleRate, int oversampling)
 {
-    sampleRate = std::isfinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= maxEngineRate
+    sampleRate = protocodus::dsp::math::IsFinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= maxEngineRate
         ? sampleRate : 48000.0;
     sustain_ = false;
     keys_ = {};
@@ -313,24 +316,15 @@ void Performer::Decimator::design(int factor) noexcept
     }
     // Cut off at 90% of the host Nyquist; beta 10 keeps the stopband
     // about 100 dB down.
-    constexpr double pi = 3.14159265358979323846, beta = 10.0;
-    const auto besselI0 = [] (double x)
-    {
-        double term = 1.0, sum = 1.0;
-        for (int k = 1; k < 40 && term > sum * 1.0e-16; ++k)
-        {
-            term *= x * x * 0.25 / (static_cast<double>(k) * k);
-            sum += term;
-        }
-        return sum;
-    };
+    constexpr double pi = protocodus::dsp::math::kPi, beta = 10.0;
     const double cutoff = 0.45 / factor, middle = (length - 1) * 0.5;
     double sum = 0.0;
     for (int i = 0; i < length; ++i)
     {
         const double n = i - middle, r = n / middle;
-        const double sinc = n == 0.0 ? 2.0 * cutoff : std::sin(2.0 * pi * cutoff * n) / (pi * n);
-        taps[static_cast<std::size_t>(i)] = sinc * besselI0(beta * std::sqrt(std::max(0.0, 1.0 - r * r)));
+        const double sinc = n == 0.0 ? 2.0 * cutoff : protocodus::dsp::math::Sin(2.0 * pi * cutoff * n) / (pi * n);
+        taps[static_cast<std::size_t>(i)] = sinc
+            * protocodus::dsp::math::BesselI0(beta * protocodus::dsp::math::Sqrt(std::max(0.0, 1.0 - r * r)));
         sum += taps[static_cast<std::size_t>(i)];
     }
     for (int i = 0; i < length; ++i)
@@ -353,29 +347,23 @@ void Performer::Decimator::push(double x) noexcept
 
 // The two channels keep independent sums in the original tap order.
 // Parallelize channels, not taps: no reassociation of the FIR's recurrence.
-void Performer::downsample(float& left,float& right) const noexcept
+void Performer::downsample(float& left, float& right) const noexcept
 {
-#if defined(__clang__) || defined(__GNUC__)
-    typedef double Stereo __attribute__((vector_size(16)));
-    const auto& a=decimators_[0];const auto& b=decimators_[1];
-    const double* const __restrict taps=a.taps.data();
-    const double* const __restrict l=a.history.data()+a.cursor;
-    const double* const __restrict r=b.history.data()+b.cursor;
-    const int len=a.length;
-    Stereo sum {0.0,0.0};
+    using protocodus::dsp::math::Double2;
+    const auto& a = decimators_[0];
+    const auto& b = decimators_[1];
+    const double* const taps = a.taps.data();
+    const double* const l = a.history.data() + a.cursor;
+    const double* const r = b.history.data() + b.cursor;
+    const int len = a.length;
+    Double2 sum = Double2::Splat(0.0);
 #if defined(__clang__)
 #pragma unroll 4
 #endif
-    for(int i=0;i<len;++i)
-    {
-        const double t=taps[i];
-        sum+=Stereo{t,t}*Stereo{l[i],r[i]};
-    }
-    left=static_cast<float>(sum[0]);right=static_cast<float>(sum[1]);
-#else
-    left=static_cast<float>(decimators_[0].output());
-    right=static_cast<float>(decimators_[1].output());
-#endif
+    for (int i = 0; i < len; ++i)
+        sum = protocodus::dsp::math::MulAdd(sum, Double2::Splat(taps[i]), Double2::Of(l[i], r[i]));
+    left = static_cast<float>(sum[0]);
+    right = static_cast<float>(sum[1]);
 }
 
 double Performer::Decimator::output() const noexcept

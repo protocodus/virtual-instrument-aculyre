@@ -8,7 +8,7 @@
 // coordinate loops runs (pairs and the odd one out; five at a time and each
 // remainder), and every listed coordinate carries a mode nothing else drives:
 // a kernel that leaves one out fails here.
-#include "CpuFeatures.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ModeBank.h"
 
 #include <cmath>
@@ -198,12 +198,12 @@ int main()
         compare("portable", aculyre::detail::runModes, layout[0], layout[1]);
         compare("precise", aculyre::detail::runModesPrecise, layout[0], layout[1]);
 #if defined(ACULYRE_HAS_FUSED_KERNELS)
-        if (instrumentCpu::hasAvx2Fma())
+        if (protocodus::dsp::math::HasAvx2Fma())
             compare("fused", aculyre::detail::runModesFused, layout[0], layout[1]);
 #endif
     }
 #if defined(ACULYRE_HAS_FUSED_KERNELS)
-    if (!instrumentCpu::hasAvx2Fma())
+    if (!protocodus::dsp::math::HasAvx2Fma())
         std::cout << "This CPU has no AVX2 + FMA: the fused kernel did not run.\n";
 #endif
     if (failures != 0)

@@ -29,9 +29,10 @@ plug-in front end yet) its plug-in rules do not apply.
   (`prepare`, `setInstrument`) designs the strings and the body and is not
   real-time; `Performer::setInstrument` is, because `Performer::prepare`
   designs all three instruments up front.
-- The string loss sections and the Thiran design are copied from Acustra
-  1.9.0 and marked so in the source. Change them in Acustra first when the
-  change is a correction to the physics they share.
+- The string loss sections and the Thiran design (originally copied from Acustra
+  1.9.0) now live in `External/ProtocodusDSP/Source/ProtocodusDSP/Filters/`
+  (`StringLoss.h` and `Thiran.h`). Change them in `dsp-shared-lib` first when
+  the change is a correction to the physics they share.
 - This repository is public. Never add Reason/Jukebox SDK material, secrets,
   third-party recordings or unreleased commercial material.
 

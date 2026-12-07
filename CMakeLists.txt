@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Aculyre VERSION 0.13.18 LANGUAGES CXX)
+project(Aculyre VERSION 0.13.19 LANGUAGES CXX)
 
 # An experimental prototype: the DSP and its Performer, no plug-in yet.
 option(BUILD_TESTING "Build the tests" ON)
@@ -43,7 +43,7 @@ endif()
 add_library(AculyreDSPCxx17 STATIC Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp)
 set_target_properties(AculyreDSPCxx17 PROPERTIES CXX_STANDARD 17)
 if(NOT MSVC)
-    target_compile_options(AculyreDSPCxx17 PRIVATE -fno-exceptions -Wall -Wextra -Werror)
+    target_compile_options(AculyreDSPCxx17 PRIVATE -fno-exceptions -fno-rtti -fno-builtin -Wall -Wextra -Werror)
 endif()
 
 if(ACULYRE_BUILD_TOOLS)

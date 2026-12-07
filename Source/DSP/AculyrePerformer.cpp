@@ -40,8 +40,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     factor_ = 1;
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
         factor_ *= 2;
-    for (auto& decimator : decimators_)
-        decimator.design(factor_);
+    decimator_.PrepareSymmetric(factor_, decimatorDelay);
     alignmentSamples_ = (factor_ - AculyreEngine::latencySamples % factor_) % factor_;
     alignment_ = {};
     alignmentCursor_ = 0;
@@ -75,8 +74,7 @@ void Performer::reset() noexcept
     keys_ = {};
     for (auto& engine : engines_)
         engine->reset();
-    for (auto& decimator : decimators_)
-        decimator.clear();
+    decimator_.Reset();
     alignment_ = {};
     alignmentCursor_ = 0;
     stage_.Reset();
@@ -172,7 +170,7 @@ void Performer::process(float* left, float* right, int numSamples) noexcept
         return;
     }
     if (!fading_ && engines_[static_cast<std::size_t>(active_)]->idle()
-        && silentPushes_ >= decimators_[0].length + alignmentSamples_ && stageResting())
+        && silentPushes_ >= decimator_.TotalTaps() + alignmentSamples_ && stageResting())
     {
         std::fill(left, left + numSamples, 0.0f);
         std::fill(right, right + numSamples, 0.0f);
@@ -193,17 +191,20 @@ void Performer::process(float* left, float* right, int numSamples) noexcept
                 {
                     const auto idx = static_cast<std::size_t>(i * factor_ + k);
                     const auto cur = static_cast<std::size_t>(alignmentCursor_);
+                    double frame[2] {};
                     for (std::size_t channel = 0; channel < 2; ++channel)
                     {
                         double& delayed = alignment_[channel][cur];
                         const double input = fast_[channel][idx];
-                        const double value = delayed;
+                        frame[channel] = delayed;
                         delayed = input;
-                        decimators_[channel].push(value);
                     }
+                    decimator_.Push(protocodus::dsp::math::Double2::Of(frame[0], frame[1]));
                     alignmentCursor_ = (alignmentCursor_ + 1) % alignmentSamples_;
                 }
-                downsample(left[done + i], right[done + i]);
+                const protocodus::dsp::math::Double2 out = decimator_.Output();
+                left[done + i] = static_cast<float>(out[0]);
+                right[done + i] = static_cast<float>(out[1]);
             }
         }
         else
@@ -213,10 +214,11 @@ void Performer::process(float* left, float* right, int numSamples) noexcept
                 for (int k = 0; k < factor_; ++k)
                 {
                     const auto idx = static_cast<std::size_t>(i * factor_ + k);
-                    decimators_[0].push(fast_[0][idx]);
-                    decimators_[1].push(fast_[1][idx]);
+                    decimator_.Push(protocodus::dsp::math::Double2::Of(fast_[0][idx], fast_[1][idx]));
                 }
-                downsample(left[done + i], right[done + i]);
+                const protocodus::dsp::math::Double2 out = decimator_.Output();
+                left[done + i] = static_cast<float>(out[0]);
+                right[done + i] = static_cast<float>(out[1]);
             }
         }
         done += count;
@@ -243,10 +245,10 @@ void Performer::finish(float* left, float* right, int numSamples) noexcept
         }
         else
             stageSilence_ = 0;
-        std::array<float, 2> frame { digitalCalibrationGain * left[i], digitalCalibrationGain * right[i] };
+        std::array<float, 2> frame { left[i], right[i] };
         stage_.Process(frame);
-        left[i] = finalHeadroomGain * frame[0];
-        right[i] = finalHeadroomGain * frame[1];
+        left[i] = frame[0];
+        right[i] = frame[1];
     }
 }
 
@@ -303,76 +305,6 @@ void Performer::render(float* left, float* right, int numSamples) noexcept
             mix(index, -1);
             fading_ = fading_ || level_[index] > 0;
         }
-}
-
-void Performer::Decimator::design(int factor) noexcept
-{
-    length = factor > 1 ? 2 * decimatorDelay * factor + 1 : 1;
-    if (factor == 1)
-    {
-        taps[0] = 1.0;
-        clear();
-        return;
-    }
-    // Cut off at 90% of the host Nyquist; beta 10 keeps the stopband
-    // about 100 dB down.
-    constexpr double pi = protocodus::dsp::math::kPi, beta = 10.0;
-    const double cutoff = 0.45 / factor, middle = (length - 1) * 0.5;
-    double sum = 0.0;
-    for (int i = 0; i < length; ++i)
-    {
-        const double n = i - middle, r = n / middle;
-        const double sinc = n == 0.0 ? 2.0 * cutoff : protocodus::dsp::math::Sin(2.0 * pi * cutoff * n) / (pi * n);
-        taps[static_cast<std::size_t>(i)] = sinc
-            * protocodus::dsp::math::BesselI0(beta * protocodus::dsp::math::Sqrt(std::max(0.0, 1.0 - r * r)));
-        sum += taps[static_cast<std::size_t>(i)];
-    }
-    for (int i = 0; i < length; ++i)
-        taps[static_cast<std::size_t>(i)] /= sum;
-    clear();
-}
-
-void Performer::Decimator::clear() noexcept
-{
-    history.fill(0.0);
-    cursor = 0;
-}
-
-void Performer::Decimator::push(double x) noexcept
-{
-    cursor = (cursor == 0 ? length : cursor) - 1;
-    history[static_cast<std::size_t>(cursor)] = x;
-    history[static_cast<std::size_t>(cursor + length)] = x;
-}
-
-// The two channels keep independent sums in the original tap order.
-// Parallelize channels, not taps: no reassociation of the FIR's recurrence.
-void Performer::downsample(float& left, float& right) const noexcept
-{
-    using protocodus::dsp::math::Double2;
-    const auto& a = decimators_[0];
-    const auto& b = decimators_[1];
-    const double* const taps = a.taps.data();
-    const double* const l = a.history.data() + a.cursor;
-    const double* const r = b.history.data() + b.cursor;
-    const int len = a.length;
-    Double2 sum = Double2::Splat(0.0);
-#if defined(__clang__)
-#pragma unroll 4
-#endif
-    for (int i = 0; i < len; ++i)
-        sum = protocodus::dsp::math::MulAdd(sum, Double2::Splat(taps[i]), Double2::Of(l[i], r[i]));
-    left = static_cast<float>(sum[0]);
-    right = static_cast<float>(sum[1]);
-}
-
-double Performer::Decimator::output() const noexcept
-{
-    const double* window = history.data() + cursor;
-    double sum = 0.0;
-    for (int i = 0; i < length; ++i)
-        sum += taps[static_cast<std::size_t>(i)] * window[i];
-    return sum;
 }
 
 } // namespace aculyre

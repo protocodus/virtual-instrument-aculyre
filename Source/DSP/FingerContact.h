@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DspMath.h"
-#include "Pair.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
 #include <cstddef>
@@ -98,15 +98,16 @@ void fingerContact(const std::array<double, capacity>& wave, std::array<double, 
     for (int first = 0; first < taps; first += batch)
     {
         // Padding repeats the last tap's offset, so the offsets still rise.
+        using protocodus::dsp::math::Double2;
         int offset[batch];
         double weightOf[batch];
-        Pair weights[batch];
+        Double2 weights[batch];
         for (int t = 0; t < batch; ++t)
         {
             const bool real = first + t < taps;
             offset[t] = tapOffset[static_cast<std::size_t>(real ? first + t : taps - 1)];
             weightOf[t] = real ? tapWeight[static_cast<std::size_t>(first + t)] : 0.0;
-            weights[t] = splat(weightOf[t]);
+            weights[t] = Double2::Splat(weightOf[t]);
         }
         // The later taps wrap round the period first: the outputs fall into
         // runs, each with its own read places.
@@ -120,13 +121,13 @@ void fingerContact(const std::array<double, capacity>& wave, std::array<double, 
             std::ptrdiff_t j = begin;
             for (; j + 1 < end; j += 2)
             {
-                Pair sum = *pairs(to + j);
+                Double2 sum = Double2::Load(to + j);
 #if defined(__clang__)
 #pragma unroll
 #endif
                 for (int t = 0; t < batch; ++t)
-                    sum = sum + weights[t] * *pairs(from + (j + shift[t]));
-                *pairs(to + j) = sum;
+                    sum = protocodus::dsp::math::MulAdd(sum, weights[t], Double2::Load(from + (j + shift[t])));
+                sum.Store(to + j);
             }
             if (j < end)
             {

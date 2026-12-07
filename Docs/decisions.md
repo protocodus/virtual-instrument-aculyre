@@ -3,6 +3,30 @@
 Accepted choices and listening verdicts, newest first. A direction chosen by
 ear is recorded as chosen by ear.
 
+## 2026-12-07: retire the 0.12.5 ±0.6 dB output reserve in favour of kTruePeakLimiter (0.13.20 candidate)
+
+**What was decided.** Retired the explicit `+0.6 dB` pre-stage trim and
+`-0.6 dB` post-stage reserve introduced in `0.12.5` (`2026-11-08: final
+digital output reserve`) around `OutputStage.h`, allowing the shared
+4x-upsampled true-peak limiter (`kTruePeakLimiter`) to enforce the `-1.5 dBFS`
+ceiling directly. Because `0.12.5` predated `kTruePeakLimiter`, the reciprocal
+trims lowered the final sample ceiling from `-1.5` to `-2.1 dBFS` and drove
+the compressor and limiter `0.6 dB` earlier; removing them raises the sample
+ceiling back to `-1.5 dBFS` so loud chords peak up to `0.6 dB` hotter while
+quiet playing keeps its nominal unity gain.
+
+**Measured.** Independent 8x and 32x Kaiser (`beta = 8.6`, 32 samples per side)
+polyphase reconstructions (`AculyreEngineTests`) on the worst-case condition
+from the `0.12.5` audit (`22.05 kHz` at `2x` oversampling, steel pickup,
+plectrum all-string stress at `volume = 4.0`) measure `-1.6879 dBFS` sample
+peak, `-1.4864 dBTP` at `8x`, and `-1.4863 dBTP` at `32x` (below the
+`-1.0 dBTP` test guard and well below `0 dBTP`), confirming the extra
+`0.6 dB` sample reserve is no longer needed.
+
+**Status.** Adopted under the Wave 2 migration request (`ProtocodusDSP v0.25.0`
+and `kTruePeakLimiter` cleanup), pending owner listening review of the hotter
+loud-chord ceiling (`-1.5 dBFS` vs `-2.1 dBFS`).
+
 ## 2026-11-23: the piezo hears half the thump (0.13.17), the owner's request
 
 The owner, on the A/B of the Shop version (0.13.5) against 0.13.16: "lower the

@@ -11,17 +11,15 @@
 // The output stage is the portfolio's (OutputStage.h) with its plucked
 // guard, kVuGuard: a soft-knee compressor that reins in strong chords while
 // retaining their velocity differences, then a look-ahead peak limiter
-// that holds every sample under
-// -1.5 dBFS. Digital calibration before that stage preserves the nominal
-// unity-control level; a final 0.6 dB reserve leaves its sample ceiling at
-// -2.1 dBFS. The reserve covers the measured intersample excursion without
-// changing physical excitation, capture electronics or the shared stage.
+// (kTruePeakLimiter) that holds every sample under -1.5 dBFS.
 
 #pragma once
 
 #include "AculyreEngine.h"
 #include "AculyrePresets.h"
 #include "OutputStage.h"
+#include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 
 #include <array>
 #include <memory>
@@ -37,14 +35,6 @@ public:
     // The engine designs up to 192 kHz, so a high host rate lowers the
     // factor: 4x runs as 2x at 88.2 and 96 kHz and as 1x above.
     static constexpr double maxEngineRate = 192000.0;
-    // Output-only calibration, after all physical/circuit observations.
-    // The 2026-11-08 612-case audit found +0.090 dB reconstructed output
-    // despite the shared stage's -1.5 dBFS sample ceiling (22.05 kHz/2x,
-    // steel pickup, repeated dense chords). 0.6 dB adds about 0.5 dB margin.
-    // These reciprocal trims retain unity gain when the stage is inactive;
-    // normal-playing levels are rechecked by the existing VU protocol.
-    static constexpr float digitalCalibrationGain = 1.071519305f; // +0.6 dB
-    static constexpr float finalHeadroomGain = 0.933254301f;       // -0.6 dB
 
     Performer();
     ~Performer();
@@ -81,20 +71,8 @@ private:
     // A linear-phase Kaiser-windowed sinc, as Ceres decimates: 62 taps per
     // factor, so its delay is 31 host samples at 2x and 4x alike.
     static constexpr int decimatorDelay = 31;
-    struct Decimator
-    {
-        static constexpr int maxTaps = 2 * decimatorDelay * maxOversampling + 1;
-        std::array<double, maxTaps> taps {};
-        // Each sample is written twice, so the newest `length` are contiguous.
-        std::array<double, 2 * maxTaps> history {};
-        int length { 1 };
-        int cursor { 0 };
-
-        void design(int factor) noexcept;
-        void clear() noexcept;
-        void push(double x) noexcept;
-        [[nodiscard]] double output() const noexcept;
-    };
+    using Decimator = protocodus::dsp::oversampling::IntegerFactorDecimator<
+        2 * decimatorDelay, maxOversampling, protocodus::dsp::math::Double2, 1>;
 
     // Runs the output stage. Once its delay holds only silence the stage is
     // reset and skipped while the silence lasts, as a sleeping engine is, so
@@ -105,7 +83,6 @@ private:
     void render(float* left, float* right, int numSamples) noexcept;
     // Only the active instrument sounds, at full level.
     void endFades() noexcept;
-    void downsample(float& left,float& right) const noexcept;
 
     // A release belongs to the oldest outstanding press of its pitch, even
     // if the tuning changed in between. The Rack can send 256 repeats plus
@@ -123,7 +100,7 @@ private:
     void releaseOldest(int note) noexcept;
 
     std::array<std::unique_ptr<AculyreEngine>, instrumentCount> engines_;
-    std::array<Decimator, 2> decimators_ {};
+    Decimator decimator_ {};
     // Round the electrical delay up to a whole host sample before decimating;
     // both capture paths share it. At most factor-1 extra engine samples.
     std::array<std::array<double, maxOversampling>, 2> alignment_ {};

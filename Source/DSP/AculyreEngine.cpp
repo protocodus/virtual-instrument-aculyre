@@ -6,6 +6,7 @@
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "FingerContact.h"
 #include "DspMath.h"
@@ -27,6 +28,7 @@ namespace
 
 namespace math = protocodus::dsp::math;
 namespace filters = protocodus::dsp::filters;
+using Double2 = math::Double2;
 
 constexpr double pi = math::kPi;
 using Complex = math::Complex;
@@ -913,10 +915,6 @@ struct Loop
     }
 };
 
-using detail::Pair;
-using detail::pairs;
-using detail::splat;
-
 // Reads every loop's arriving wave into `wave`. Each loop's dispersion is a
 // chain of sections, every one waiting on the last: read loop by loop, a
 // loop's chain left little else to do meanwhile, and its stage count, which
@@ -1006,39 +1004,44 @@ struct LoopFilters
             for (; k + 3 < fastCount; k += 4)
             {
                 const auto i = static_cast<std::size_t>(k);
-                const Pair x0 = *pairs(wave + k), x1 = *pairs(wave + k + 2);
-                const Pair pi0 = *pairs(&previousInput[i]), pi1 = *pairs(&previousInput[i + 2]);
-                const Pair d0 = x0 - pi0, d1 = x1 - pi1;
-                const Pair pd0 = *pairs(&previousDifference[i]), pd1 = *pairs(&previousDifference[i + 2]);
-                const Pair w0 = *pairs(&c0[i]) * d0 + *pairs(&c1[i]) * pd0;
-                const Pair w1 = *pairs(&c0[i + 2]) * d1 + *pairs(&c1[i + 2]) * pd1;
-                const Pair u10 = *pairs(&u1[i]), u11 = *pairs(&u1[i + 2]);
-                const Pair u20 = *pairs(&u2[i]), u21 = *pairs(&u2[i + 2]);
-                const Pair out0 = w0 - *pairs(&a1[i]) * u10 - *pairs(&a2[i]) * u20;
-                const Pair out1 = w1 - *pairs(&a1[i + 2]) * u11 - *pairs(&a2[i + 2]) * u21;
-                *pairs(&previousInput[i]) = x0;
-                *pairs(&previousInput[i + 2]) = x1;
-                *pairs(&previousDifference[i]) = d0;
-                *pairs(&previousDifference[i + 2]) = d1;
-                *pairs(&u2[i]) = u10;
-                *pairs(&u2[i + 2]) = u11;
-                *pairs(&u1[i]) = out0;
-                *pairs(&u1[i + 2]) = out1;
-                *pairs(wave + k) = x0 - out0;
-                *pairs(wave + k + 2) = x1 - out1;
+                const Double2 x0 = Double2::Load(wave + k), x1 = Double2::Load(wave + k + 2);
+                const Double2 pi0 = Double2::Load(&previousInput[i]), pi1 = Double2::Load(&previousInput[i + 2]);
+                const Double2 d0 = x0 - pi0, d1 = x1 - pi1;
+                const Double2 pd0 = Double2::Load(&previousDifference[i]), pd1 = Double2::Load(&previousDifference[i + 2]);
+                const Double2 w0 = math::MulAdd(Double2::Load(&c1[i]) * pd0, Double2::Load(&c0[i]), d0);
+                const Double2 w1 = math::MulAdd(Double2::Load(&c1[i + 2]) * pd1, Double2::Load(&c0[i + 2]), d1);
+                const Double2 u10 = Double2::Load(&u1[i]), u11 = Double2::Load(&u1[i + 2]);
+                const Double2 u20 = Double2::Load(&u2[i]), u21 = Double2::Load(&u2[i + 2]);
+                const Double2 out0 = math::MulSub(math::MulSub(w0, Double2::Load(&a1[i]), u10),
+                                                  Double2::Load(&a2[i]), u20);
+                const Double2 out1 = math::MulSub(math::MulSub(w1, Double2::Load(&a1[i + 2]), u11),
+                                                  Double2::Load(&a2[i + 2]), u21);
+                x0.Store(&previousInput[i]);
+                x1.Store(&previousInput[i + 2]);
+                d0.Store(&previousDifference[i]);
+                d1.Store(&previousDifference[i + 2]);
+                u10.Store(&u2[i]);
+                u11.Store(&u2[i + 2]);
+                out0.Store(&u1[i]);
+                out1.Store(&u1[i + 2]);
+                (x0 - out0).Store(wave + k);
+                (x1 - out1).Store(wave + k + 2);
             }
             for (; k + 1 < fastCount; k += 2)
             {
                 const auto i = static_cast<std::size_t>(k);
-                const Pair x = *pairs(wave + k);
-                const Pair difference = x - *pairs(&previousInput[i]);
-                const Pair w = *pairs(&c0[i]) * difference + *pairs(&c1[i]) * *pairs(&previousDifference[i]);
-                const Pair u = w - *pairs(&a1[i]) * *pairs(&u1[i]) - *pairs(&a2[i]) * *pairs(&u2[i]);
-                *pairs(&previousInput[i]) = x;
-                *pairs(&previousDifference[i]) = difference;
-                *pairs(&u2[i]) = *pairs(&u1[i]);
-                *pairs(&u1[i]) = u;
-                *pairs(wave + k) = x - u;
+                const Double2 x = Double2::Load(wave + k);
+                const Double2 difference = x - Double2::Load(&previousInput[i]);
+                const Double2 w = math::MulAdd(Double2::Load(&c1[i]) * Double2::Load(&previousDifference[i]),
+                                               Double2::Load(&c0[i]), difference);
+                const Double2 u1v = Double2::Load(&u1[i]);
+                const Double2 u = math::MulSub(math::MulSub(w, Double2::Load(&a1[i]), u1v),
+                                               Double2::Load(&a2[i]), Double2::Load(&u2[i]));
+                x.Store(&previousInput[i]);
+                difference.Store(&previousDifference[i]);
+                u1v.Store(&u2[i]);
+                u.Store(&u1[i]);
+                (x - u).Store(wave + k);
             }
             const int end = prefixOnly ? activePrefix : count;
             for (; k < end; ++k)
@@ -1167,14 +1170,17 @@ struct LoopFilters
         const auto secondOrderPair = [&] (int k)
         {
             const auto i = static_cast<std::size_t>(k);
-            const Pair x = *pairs(wave + k);
-            const Pair a1 = *pairs(&thiranA1[i]), a2 = *pairs(&thiranA2[i]);
-            const Pair y = a2 * x + a1 * *pairs(&tx1[i]) + *pairs(&tx2[i]) - a1 * *pairs(&ty1[i]) - a2 * *pairs(&ty2[i]);
-            *pairs(&tx2[i]) = *pairs(&tx1[i]);
-            *pairs(&tx1[i]) = x;
-            *pairs(&ty2[i]) = *pairs(&ty1[i]);
-            *pairs(&ty1[i]) = y;
-            *pairs(wave + k) = y;
+            const Double2 x = Double2::Load(wave + k);
+            const Double2 a1 = Double2::Load(&thiranA1[i]), a2 = Double2::Load(&thiranA2[i]);
+            const Double2 tx1v = Double2::Load(&tx1[i]), ty1v = Double2::Load(&ty1[i]);
+            const Double2 y = math::MulSub(
+                math::MulSub(math::MulAdd(a2 * x, a1, tx1v) + Double2::Load(&tx2[i]), a1, ty1v),
+                a2, Double2::Load(&ty2[i]));
+            tx1v.Store(&tx2[i]);
+            x.Store(&tx1[i]);
+            ty1v.Store(&ty2[i]);
+            y.Store(&ty1[i]);
+            y.Store(wave + k);
         };
         if (firstOrderCount == 0)
         {
@@ -1182,25 +1188,29 @@ struct LoopFilters
             for (; k + 3 < count; k += 4)
             {
                 const auto i = static_cast<std::size_t>(k);
-                const Pair x0 = *pairs(wave + k), x1 = *pairs(wave + k + 2);
-                const Pair a10 = *pairs(&thiranA1[i]), a11 = *pairs(&thiranA1[i + 2]);
-                const Pair a20 = *pairs(&thiranA2[i]), a21 = *pairs(&thiranA2[i + 2]);
-                const Pair tx10 = *pairs(&tx1[i]), tx11 = *pairs(&tx1[i + 2]);
-                const Pair tx20 = *pairs(&tx2[i]), tx21 = *pairs(&tx2[i + 2]);
-                const Pair ty10 = *pairs(&ty1[i]), ty11 = *pairs(&ty1[i + 2]);
-                const Pair ty20 = *pairs(&ty2[i]), ty21 = *pairs(&ty2[i + 2]);
-                const Pair y0 = a20 * x0 + a10 * tx10 + tx20 - a10 * ty10 - a20 * ty20;
-                const Pair y1 = a21 * x1 + a11 * tx11 + tx21 - a11 * ty11 - a21 * ty21;
-                *pairs(&tx2[i]) = tx10;
-                *pairs(&tx2[i + 2]) = tx11;
-                *pairs(&tx1[i]) = x0;
-                *pairs(&tx1[i + 2]) = x1;
-                *pairs(&ty2[i]) = ty10;
-                *pairs(&ty2[i + 2]) = ty11;
-                *pairs(&ty1[i]) = y0;
-                *pairs(&ty1[i + 2]) = y1;
-                *pairs(wave + k) = y0;
-                *pairs(wave + k + 2) = y1;
+                const Double2 x0 = Double2::Load(wave + k), x1 = Double2::Load(wave + k + 2);
+                const Double2 a10 = Double2::Load(&thiranA1[i]), a11 = Double2::Load(&thiranA1[i + 2]);
+                const Double2 a20 = Double2::Load(&thiranA2[i]), a21 = Double2::Load(&thiranA2[i + 2]);
+                const Double2 tx10 = Double2::Load(&tx1[i]), tx11 = Double2::Load(&tx1[i + 2]);
+                const Double2 tx20 = Double2::Load(&tx2[i]), tx21 = Double2::Load(&tx2[i + 2]);
+                const Double2 ty10 = Double2::Load(&ty1[i]), ty11 = Double2::Load(&ty1[i + 2]);
+                const Double2 ty20 = Double2::Load(&ty2[i]), ty21 = Double2::Load(&ty2[i + 2]);
+                const Double2 y0 = math::MulSub(
+                    math::MulSub(math::MulAdd(a20 * x0, a10, tx10) + tx20, a10, ty10),
+                    a20, ty20);
+                const Double2 y1 = math::MulSub(
+                    math::MulSub(math::MulAdd(a21 * x1, a11, tx11) + tx21, a11, ty11),
+                    a21, ty21);
+                tx10.Store(&tx2[i]);
+                tx11.Store(&tx2[i + 2]);
+                x0.Store(&tx1[i]);
+                x1.Store(&tx1[i + 2]);
+                ty10.Store(&ty2[i]);
+                ty11.Store(&ty2[i + 2]);
+                y0.Store(&ty1[i]);
+                y1.Store(&ty1[i + 2]);
+                y0.Store(wave + k);
+                y1.Store(wave + k + 2);
             }
             for (; k + 1 < count; k += 2)
                 secondOrderPair(k);
@@ -1240,22 +1250,22 @@ struct LoopFilters
             for (; j + 3 < loopsWithStage; j += 4)
             {
                 const auto idx = static_cast<std::size_t>(j);
-                const Pair y0 = *pairs(sorted + j), y1 = *pairs(sorted + j + 2);
-                const Pair d0 = *pairs(&dispersion[idx]), d1 = *pairs(&dispersion[idx + 2]);
-                const Pair s0 = *pairs(state + j), s1 = *pairs(state + j + 2);
-                const Pair out0 = d0 * y0 + s0, out1 = d1 * y1 + s1;
-                *pairs(state + j) = y0 - d0 * out0;
-                *pairs(state + j + 2) = y1 - d1 * out1;
-                *pairs(sorted + j) = out0;
-                *pairs(sorted + j + 2) = out1;
+                const Double2 y0 = Double2::Load(sorted + j), y1 = Double2::Load(sorted + j + 2);
+                const Double2 d0 = Double2::Load(&dispersion[idx]), d1 = Double2::Load(&dispersion[idx + 2]);
+                const Double2 s0 = Double2::Load(state + j), s1 = Double2::Load(state + j + 2);
+                const Double2 out0 = math::MulAdd(s0, d0, y0), out1 = math::MulAdd(s1, d1, y1);
+                math::MulSub(y0, d0, out0).Store(state + j);
+                math::MulSub(y1, d1, out1).Store(state + j + 2);
+                out0.Store(sorted + j);
+                out1.Store(sorted + j + 2);
             }
             for (; j + 1 < loopsWithStage; j += 2)
             {
-                const Pair y = *pairs(sorted + j);
-                const Pair d = *pairs(&dispersion[static_cast<std::size_t>(j)]);
-                const Pair out = d * y + *pairs(state + j);
-                *pairs(state + j) = y - d * out;
-                *pairs(sorted + j) = out;
+                const Double2 y = Double2::Load(sorted + j);
+                const Double2 d = Double2::Load(&dispersion[static_cast<std::size_t>(j)]);
+                const Double2 out = math::MulAdd(Double2::Load(state + j), d, y);
+                math::MulSub(y, d, out).Store(state + j);
+                out.Store(sorted + j);
             }
             for (; j < loopsWithStage; ++j)
             {
@@ -1283,26 +1293,27 @@ struct LoopFilters
                 int j = 0;
                 for (; j + 3 < loopsWithPair; j += 4)
                 {
-                    const Pair y0 = *pairs(sorted + j), y1 = *pairs(sorted + j + 2);
-                    const Pair c20 = *pairs(c2 + j), c21 = *pairs(c2 + j + 2);
-                    const Pair s00 = *pairs(s0 + j), s01 = *pairs(s0 + j + 2);
-                    const Pair out0 = c20 * y0 + s00, out1 = c21 * y1 + s01;
-                    const Pair c10 = *pairs(c1 + j), c11 = *pairs(c1 + j + 2);
-                    const Pair s10 = *pairs(s1 + j), s11 = *pairs(s1 + j + 2);
-                    *pairs(s0 + j) = c10 * (y0 - out0) + s10;
-                    *pairs(s0 + j + 2) = c11 * (y1 - out1) + s11;
-                    *pairs(s1 + j) = y0 - c20 * out0;
-                    *pairs(s1 + j + 2) = y1 - c21 * out1;
-                    *pairs(sorted + j) = out0;
-                    *pairs(sorted + j + 2) = out1;
+                    const Double2 y0 = Double2::Load(sorted + j), y1 = Double2::Load(sorted + j + 2);
+                    const Double2 c20 = Double2::Load(c2 + j), c21 = Double2::Load(c2 + j + 2);
+                    const Double2 s00 = Double2::Load(s0 + j), s01 = Double2::Load(s0 + j + 2);
+                    const Double2 out0 = math::MulAdd(s00, c20, y0), out1 = math::MulAdd(s01, c21, y1);
+                    const Double2 c10 = Double2::Load(c1 + j), c11 = Double2::Load(c1 + j + 2);
+                    const Double2 s10 = Double2::Load(s1 + j), s11 = Double2::Load(s1 + j + 2);
+                    math::MulAdd(s10, c10, y0 - out0).Store(s0 + j);
+                    math::MulAdd(s11, c11, y1 - out1).Store(s0 + j + 2);
+                    math::MulSub(y0, c20, out0).Store(s1 + j);
+                    math::MulSub(y1, c21, out1).Store(s1 + j + 2);
+                    out0.Store(sorted + j);
+                    out1.Store(sorted + j + 2);
                 }
                 for (; j + 1 < loopsWithPair; j += 2)
                 {
-                    const Pair y = *pairs(sorted + j);
-                    const Pair out = *pairs(c2 + j) * y + *pairs(s0 + j);
-                    *pairs(s0 + j) = *pairs(c1 + j) * (y - out) + *pairs(s1 + j);
-                    *pairs(s1 + j) = y - *pairs(c2 + j) * out;
-                    *pairs(sorted + j) = out;
+                    const Double2 y = Double2::Load(sorted + j);
+                    const Double2 c2v = Double2::Load(c2 + j);
+                    const Double2 out = math::MulAdd(Double2::Load(s0 + j), c2v, y);
+                    math::MulAdd(Double2::Load(s1 + j), Double2::Load(c1 + j), y - out).Store(s0 + j);
+                    math::MulSub(y, c2v, out).Store(s1 + j);
+                    out.Store(sorted + j);
                 }
                 for (; j < loopsWithPair; ++j)
                 {
@@ -1394,29 +1405,29 @@ struct BarMatrix
 };
 
 // A matrix stored by its columns, applied to v: each column is one vector
-// step over the rows, two rows a Pair, and every row adds its terms in
+// step over the rows, two rows a Double2, and every row adds its terms in
 // column order, as row by row.
 inline BarVector applyColumns(const BarMatrix& columns, const BarVector& v) noexcept
 {
     static_assert(barCoordinates == 10, "the rows pair up");
-    Pair r0 = splat(0.0), r1 = splat(0.0), r2 = splat(0.0), r3 = splat(0.0), r4 = splat(0.0);
+    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0),
+            r3 = Double2::Splat(0.0), r4 = Double2::Splat(0.0);
     for (std::size_t j = 0; j < barCoordinates; ++j)
     {
-        const Pair* const column = pairs(columns.m[j].data());
-        const Pair x = splat(v[j]);
-        r0 += column[0] * x;
-        r1 += column[1] * x;
-        r2 += column[2] * x;
-        r3 += column[3] * x;
-        r4 += column[4] * x;
+        const double* const column = columns.m[j].data();
+        const Double2 x = Double2::Splat(v[j]);
+        r0 = math::MulAdd(r0, Double2::Load(column), x);
+        r1 = math::MulAdd(r1, Double2::Load(column + 2), x);
+        r2 = math::MulAdd(r2, Double2::Load(column + 4), x);
+        r3 = math::MulAdd(r3, Double2::Load(column + 6), x);
+        r4 = math::MulAdd(r4, Double2::Load(column + 8), x);
     }
     alignas(16) BarVector r;
-    Pair* const rows = pairs(r.data());
-    rows[0] = r0;
-    rows[1] = r1;
-    rows[2] = r2;
-    rows[3] = r3;
-    rows[4] = r4;
+    r0.Store(r.data());
+    r1.Store(r.data() + 2);
+    r2.Store(r.data() + 4);
+    r3.Store(r.data() + 6);
+    r4.Store(r.data() + 8);
     return r;
 }
 
@@ -3927,12 +3938,12 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
             modalF += *detail::float4s(&bank.shape[c][m]) * pre[c];
         auto& group = bank.groups[m / ModeBank::lanes];
         const std::size_t lane = m % ModeBank::lanes;
-        const Pair modal0 { static_cast<double>(modalF[0]), static_cast<double>(modalF[1]) };
-        const Pair modal1 { static_cast<double>(modalF[2]), static_cast<double>(modalF[3]) };
-        *pairs(&group.s1[lane]) -= modal0;
-        *pairs(&group.s1[lane + 2]) -= modal1;
-        *pairs(&group.s2[lane]) -= modal0;
-        *pairs(&group.s2[lane + 2]) -= modal1;
+        const Double2 modal0 = Double2::Of(static_cast<double>(modalF[0]), static_cast<double>(modalF[1]));
+        const Double2 modal1 = Double2::Of(static_cast<double>(modalF[2]), static_cast<double>(modalF[3]));
+        (Double2::Load(&group.s1[lane]) - modal0).Store(&group.s1[lane]);
+        (Double2::Load(&group.s1[lane + 2]) - modal1).Store(&group.s1[lane + 2]);
+        (Double2::Load(&group.s2[lane]) - modal0).Store(&group.s2[lane]);
+        (Double2::Load(&group.s2[lane + 2]) - modal1).Store(&group.s2[lane + 2]);
         *detail::float4s(&group.s1Float[lane]) = detail::Float4 {
             static_cast<float>(group.s1[lane]), static_cast<float>(group.s1[lane + 1]),
             static_cast<float>(group.s1[lane + 2]), static_cast<float>(group.s1[lane + 3]) };
@@ -4162,7 +4173,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         }
 
         filters.read(loops, 2 * count, wave);
-        Pair d0 = splat(0.0), d1 = splat(0.0), d2 = splat(0.0), d3 = splat(0.0), d4 = splat(0.0);
+        Double2 d0 = Double2::Splat(0.0), d1 = Double2::Splat(0.0), d2 = Double2::Splat(0.0),
+                d3 = Double2::Splat(0.0), d4 = Double2::Splat(0.0);
         for (int index = 0; index < count; ++index)
         {
             State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
@@ -4194,21 +4206,20 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 vnDrive = rotation.normalForce(normal, vpDrive);
                 vpDrive = rotation.parallelForce(normal, vpDrive);
             }
-            const Pair* const c = pairs(coupling[static_cast<std::size_t>(index)].data());
-            const Pair n = splat(vnDrive);
-            d0 += c[0] * n;
-            d1 += c[1] * Pair { vpDrive, vnDrive };
-            d2 += c[2] * n;
-            d3 += c[3] * n;
-            d4 += c[4] * n;
+            const double* const c = coupling[static_cast<std::size_t>(index)].data();
+            const Double2 n = Double2::Splat(vnDrive);
+            d0 = math::MulAdd(d0, Double2::Load(c), n);
+            d1 = math::MulAdd(d1, Double2::Load(c + 2), Double2::Of(vpDrive, vnDrive));
+            d2 = math::MulAdd(d2, Double2::Load(c + 4), n);
+            d3 = math::MulAdd(d3, Double2::Load(c + 6), n);
+            d4 = math::MulAdd(d4, Double2::Load(c + 8), n);
         }
         alignas(16) BarVector drive;
-        Pair* const d = pairs(drive.data());
-        d[0] = d0;
-        d[1] = d1;
-        d[2] = d2;
-        d[3] = d3;
-        d[4] = d4;
+        d0.Store(drive.data());
+        d1.Store(drive.data() + 2);
+        d2.Store(drive.data() + 4);
+        d3.Store(drive.data() + 6);
+        d4.Store(drive.data() + 8);
 
         ModeBank& bank = s.bank;
         if (s.modalPastStale)
@@ -4229,13 +4240,13 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
 #pragma unroll
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
-            pairs(net.data())[p] = d[p] - pairs(s.massPast.data())[p];
+            (Double2::Load(drive.data() + 2 * p) - Double2::Load(s.massPast.data() + 2 * p)).Store(net.data() + 2 * p);
         alignas(16) BarVector rhs = applyColumns(y0, net);
 #if defined(__clang__)
 #pragma unroll
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
-            pairs(rhs.data())[p] += pairs(past.data())[p] + pairs(s.residualPast.data())[p];
+            (Double2::Load(rhs.data() + 2 * p) + Double2::Load(past.data() + 2 * p) + Double2::Load(s.residualPast.data() + 2 * p)).Store(rhs.data() + 2 * p);
         const BarVector velocity = applyColumns(solve, rhs);
         const BarVector stringLoad = applyColumns(zg, velocity);
         alignas(16) BarVector plateForce;
@@ -4262,7 +4273,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         {
             const BarVector spring = applyColumns(s.residualColumns, plateForce);
             for (std::size_t p = 0; p < barCoordinates / 2; ++p)
-                pairs(s.residualPast.data())[p] = -pairs(spring.data())[p];
+                (-Double2::Load(spring.data() + 2 * p)).Store(s.residualPast.data() + 2 * p);
         }
         double radiatedLeft = 0.0, radiatedRight = 0.0;
         // Once the strings have died away, double precision, so that the
@@ -4280,13 +4291,13 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         for (int index = 0; index < count; index += 2)
         {
             const auto at = static_cast<std::size_t>(index);
-            Pair sum = splat(velocity[0]) + *pairs(&port[1][at]) * splat(velocity[1]);
+            Double2 sum = math::MulAdd(Double2::Splat(velocity[0]), Double2::Load(&port[1][at]), Double2::Splat(velocity[1]));
 #if defined(__clang__)
 #pragma unroll
 #endif
             for (std::size_t bend = 0; bend < maxBends; ++bend)
-                sum += *pairs(&port[3 + bend][at]) * splat(velocity[3 + bend]);
-            *pairs(&normalPort[index]) = sum;
+                sum = math::MulAdd(sum, Double2::Load(&port[3 + bend][at]), Double2::Splat(velocity[3 + bend]));
+            sum.Store(&normalPort[index]);
         }
         for (int index = 0; index < count; ++index)
         {
@@ -4321,14 +4332,15 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         s.pressureLeft = pressureLeft;
         s.pressureRight = pressureRight;
         {
-            const Pair smooth = splat(s.outputSmoothing);
+            const Double2 smooth = Double2::Splat(s.outputSmoothing);
 #if defined(__clang__)
 #pragma unroll
 #endif
             for (std::size_t p = 0; p < s.output.size() / 2; ++p)
             {
-                Pair& out = pairs(s.output.data())[p];
-                out += (pairs(s.outputTarget.data())[p] - out) * smooth;
+                Double2 out = Double2::Load(s.output.data() + 2 * p);
+                out = math::MulAdd(out, Double2::Load(s.outputTarget.data() + 2 * p) - out, smooth);
+                out.Store(s.output.data() + 2 * p);
             }
         }
         // The room runs even unsent, so turning it up meets a live tail.

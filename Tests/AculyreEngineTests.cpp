@@ -1382,10 +1382,9 @@ int main()
         }
     }
 
-    // The shared stage leaves quiet playing untouched. The Performer's
-    // reciprocal digital calibration/reserve adds two float roundings, only
-    // later by the output-stage look-ahead, and lowers the final sample
-    // ceiling from -1.5 to -2.1 dBFS to cover measured intersample peaks.
+    // The shared stage leaves quiet playing untouched (apart from the
+    // output-stage look-ahead latency) and enforces the -1.5 dBFS ceiling
+    // directly with kTruePeakLimiter, without external ±0.6 dB trims.
     {
         aculyre::Performer performer;
         performer.prepare(48000.0);
@@ -1408,12 +1407,83 @@ int main()
         }
         bool same = true;
         for (int i = 0; i + lookahead < 24000; ++i)
+            same = same && l[static_cast<std::size_t>(i + lookahead)] == el[static_cast<std::size_t>(i)];
+        check(same, "quiet playing passes through the output stage unchanged");
+
+        const auto reconstructTruePeak = [] (const std::vector<float>& left, const std::vector<float>& right,
+                                             int oversampling, int halfWidth)
         {
-            const float expected = aculyre::Performer::finalHeadroomGain
-                * (aculyre::Performer::digitalCalibrationGain * el[static_cast<std::size_t>(i)]);
-            same = same && l[static_cast<std::size_t>(i + lookahead)] == expected;
-        }
-        check(same, "quiet playing changes only by the documented output trims and their float roundings");
+            const auto besselI0 = [] (double x)
+            {
+                double sum = 1.0, term = 1.0;
+                const double half = 0.5 * x;
+                for (int k = 1; k <= 32; ++k)
+                {
+                    term *= (half * half) / static_cast<double>(k * k);
+                    sum += term;
+                }
+                return sum;
+            };
+            constexpr double beta = 8.6;
+            const double pi = std::acos(-1.0);
+            const double denom = besselI0(beta);
+            std::vector<std::vector<double>> phases(static_cast<std::size_t>(oversampling - 1));
+            const int taps = 2 * halfWidth;
+            std::vector<double> phaseL1(static_cast<std::size_t>(oversampling - 1));
+            for (int p = 1; p < oversampling; ++p)
+            {
+                const double mu = static_cast<double>(p) / static_cast<double>(oversampling);
+                auto& h = phases[static_cast<std::size_t>(p - 1)];
+                h.resize(static_cast<std::size_t>(taps));
+                double sum = 0.0;
+                for (int k = 0; k < taps; ++k)
+                {
+                    const double n = static_cast<double>(k - (halfWidth - 1)) - mu;
+                    const double u = n / static_cast<double>(halfWidth);
+                    const double w = std::abs(u) < 1.0 ? besselI0(beta * std::sqrt(1.0 - u * u)) / denom : 0.0;
+                    const double sinc = std::abs(n) < 1.0e-12 ? 1.0 : std::sin(pi * n) / (pi * n);
+                    h[static_cast<std::size_t>(k)] = sinc * w;
+                    sum += h[static_cast<std::size_t>(k)];
+                }
+                double l1 = 0.0;
+                for (double& tap : h)
+                {
+                    tap /= sum;
+                    l1 += std::abs(tap);
+                }
+                phaseL1[static_cast<std::size_t>(p - 1)] = l1;
+            }
+            const double maxL1 = *std::max_element(phaseL1.begin(), phaseL1.end());
+            double peak = 0.0;
+            const int count = static_cast<int>(left.size());
+            for (int i = 0; i < count; ++i)
+                peak = std::max({ peak, static_cast<double>(std::abs(left[static_cast<std::size_t>(i)])),
+                                  static_cast<double>(std::abs(right[static_cast<std::size_t>(i)])) });
+            for (int i = halfWidth - 1; i + halfWidth < count; ++i)
+            {
+                double winMax = 0.0;
+                for (int k = 0; k < taps; ++k)
+                {
+                    const int idx = i - (halfWidth - 1) + k;
+                    winMax = std::max({ winMax, static_cast<double>(std::abs(left[static_cast<std::size_t>(idx)])),
+                                        static_cast<double>(std::abs(right[static_cast<std::size_t>(idx)])) });
+                }
+                if (winMax * maxL1 <= peak)
+                    continue;
+                for (const auto& h : phases)
+                {
+                    double vl = 0.0, vr = 0.0;
+                    for (int k = 0; k < taps; ++k)
+                    {
+                        const int idx = i - (halfWidth - 1) + k;
+                        vl += h[static_cast<std::size_t>(k)] * static_cast<double>(left[static_cast<std::size_t>(idx)]);
+                        vr += h[static_cast<std::size_t>(k)] * static_cast<double>(right[static_cast<std::size_t>(idx)]);
+                    }
+                    peak = std::max({ peak, std::abs(vl), std::abs(vr) });
+                }
+            }
+            return peak;
+        };
 
         aculyre::PlayingControls loud = controls;
         loud.volume = 4.0;
@@ -1429,9 +1499,53 @@ int main()
                 peak = std::max({ peak, static_cast<double>(std::abs(l[static_cast<std::size_t>(i)])),
                                   static_cast<double>(std::abs(r[static_cast<std::size_t>(i)])) });
         }
-        const double finalCeiling = protocodus::OutputStage<2>::kCeiling * aculyre::Performer::finalHeadroomGain;
+        const double finalCeiling = protocodus::OutputStage<2>::kCeiling;
+        const double chord8x = reconstructTruePeak(l, r, 8, 32);
         check(peak > 0.99 * finalCeiling && peak <= finalCeiling * (1.0 + 1e-6),
-              "the final reserve holds a chord 12 dB too loud at the -2.1 dBFS sample ceiling");
+              "kTruePeakLimiter holds a chord 12 dB too loud at the -1.5 dBFS ceiling");
+        // Tighter -1.0 dBTP guard catches any regression in true-peak limiting
+        // (independent 8x/32x reconstruction measures -1.4864 / -1.4863 dBTP).
+        constexpr double maxTruePeak = 0.89125093813374556; // 10^(-1.0 / 20)
+        check(chord8x <= maxTruePeak, "independent 8x Kaiser-8.6 peak stays below -1.0 dBTP on loud chord");
+
+        // Reproduce the historical 22.05 kHz / 2x steel-pickup overload stress
+        // from output-headroom-2026-11-08.md and measure independent 8x and 32x
+        // Kaiser-8.6 true peaks now that kTruePeakLimiter guards OutputStage.
+        aculyre::Performer stress;
+        stress.prepare(22050.0, 2);
+        aculyre::PlayingControls steelMax = aculyre::Performer::defaultControls(0);
+        steelMax.technique = aculyre::Technique::Plectrum;
+        steelMax.piezo = 1.0;
+        steelMax.volume = 4.0;
+        steelMax.room = 1.0;
+        steelMax.width = 2.0;
+        steelMax.sympathy = 1.0;
+        stress.setInstrument(0);
+        stress.setControls(steelMax);
+        const int stressSamples = 22050 * 4;
+        std::vector<float> sl(static_cast<std::size_t>(stressSamples)), sr(static_cast<std::size_t>(stressSamples));
+        for (int pos = 0; pos < stressSamples; pos += 64)
+        {
+            if (pos == 0 || pos == 22050 || pos == 44100 || pos == 55125)
+                for (int i = 0; i < aculyre::lyreHarpSteel.stringCount; ++i)
+                    stress.noteOn(aculyre::lyreHarpSteel.strings[static_cast<std::size_t>(i)].midiNote, 1.0f);
+            const int n = std::min(64, stressSamples - pos);
+            stress.process(sl.data() + pos, sr.data() + pos, n);
+        }
+        double stressSamplePeak = 0.0;
+        for (int i = 0; i < stressSamples; ++i)
+            stressSamplePeak = std::max({ stressSamplePeak, static_cast<double>(std::abs(sl[static_cast<std::size_t>(i)])),
+                                          static_cast<double>(std::abs(sr[static_cast<std::size_t>(i)])) });
+        const double stress8x = reconstructTruePeak(sl, sr, 8, 32);
+        const double stress32x = reconstructTruePeak(sl, sr, 32, 32);
+        std::printf("22.05 kHz/2x steel pickup stress: sample %+.4f dBFS, 8x %+.4f dBTP, 32x %+.4f dBTP\n",
+                    20.0 * std::log10(stressSamplePeak + 1e-30),
+                    20.0 * std::log10(stress8x + 1e-30),
+                    20.0 * std::log10(stress32x + 1e-30));
+        check(stressSamplePeak <= finalCeiling * (1.0 + 1e-6),
+              "22.05 kHz/2x steel pickup stress holds sample peak under -1.5 dBFS");
+        check(stress8x <= maxTruePeak && stress32x <= maxTruePeak,
+              "22.05 kHz/2x steel pickup stress stays below -1.0 dBTP at 8x and 32x");
     }
 
     // An audio reset leaves nothing of what was played: after a phrase that

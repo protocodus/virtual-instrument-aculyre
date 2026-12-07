@@ -53,6 +53,18 @@ reference recording below, dry.
 
 ## Version history
 
+- **0.13.20** (source candidate): loud chords peak up to 0.6 dB higher now
+  that the redundant ±0.6 dB output trim/reserve is removed and
+  `kTruePeakLimiter` enforces the -1.5 dBFS ceiling directly (up from
+  -2.1 dBFS, with the guard compressor and limiter acting 0.6 dB later);
+  quiet playing keeps its nominal level. Replacing the local SIMD pair type
+  with `ProtocodusDSP::math::Double2` alters floating-point FMA/rounding
+  accumulation order in the bare engine by at most -128 dB relative to peak
+  across single notes (inaudible); adopting
+  `IntegerFactorDecimator::PrepareSymmetric` in `Performer`'s stereo
+  decimator also alters rounding order at 2x and 4x oversampling (`1x`
+  factory demos do not pass through the decimator).
+
 - **0.13.18** (source candidate) — The stereo room now uses ten directional image-source reflections and a diffuse tail shared with Acustra and Aculele. Its low end decays in 1.1 seconds and its 4 kHz band in 0.45 seconds. The first floor reflection reaches both microphones at 4.6 ms. The Gut Lyre pickup gains 0.10 dB to keep its factory level within 1 dB of the microphones.
 
 - **0.13.17** (2026-11-23): the piezo's thump is half as loud (owner: "lower
@@ -1046,27 +1058,28 @@ every new instrument) with its guard for the plucked instruments
 (`kVuGuard`): a compressor on the louder channel's power averaged over the
 meter's 300 ms (10 ms attack, 300 ms release, ratio 10 over a 16 dB knee
 from -11 to +5 VU), then a peak limiter that looks 2 ms ahead and holds
-every sample under -1.5 dBFS. Since 0.12.5, explicit digital calibration of
-+0.6 dB before that stage and a final -0.6 dB reserve retain nominal quiet
-level while putting the delivered sample ceiling at -2.1 dBFS. A 612-case
-output audit found a +0.090 dB reconstructed peak at 22.05 kHz/2x despite
-the old sample ceiling; the reserve adds about 0.5 dB of measured margin.
-It changes no string force, body parameter or piezo voltage. The ordinary
-VU protocol is retained. A VU reading above zero is a loudness reference,
-distinct from clipping at digital full scale. The portfolio's earlier guard read each
-sample's power with an 80 ms attack and its knee centred at -2 VU, so a
-chord's attack set its gain: the median four-note chord read 0.2-0.4 dB
-quieter at velocity 127 than at 110 on the microphones, and the gut lyre's
-0.8 dB quieter than at 90. Through this one it rises 1.7-2.4 dB from velocity 90 to 127 on the lyre harps and
-0.6-1.9 dB on the gut lyre, whose plucks gain only 1.8 dB there unguarded.
-Quiet playing retains nominal unity gain apart from two float roundings.
-In the original guard calibration, single notes read within 0.3 dB of
-their own level but for the loudest strings at full velocity (up to 2.1 dB
-lower), and the hardest chords read -1.6 VU or less. The look-ahead delays
-the output by 2 ms rounded down to 4 samples (88 at 44.1 kHz, 96 at
-48 kHz). The output reserve adds no delay; the circuit alignment remains
-seven engine samples, rounded up to whole host samples by the Performer.
-The current output audit and its limits are described in
+every sample under -1.5 dBFS (`kTruePeakLimiter`). Since 0.13.20 (superseding
+0.12.5's explicit +0.6 dB / -0.6 dB calibration and reserve around the stage),
+`OutputStage.h` enforces the strict -1.5 dBFS delivered sample ceiling directly
+while retaining nominal unity gain for quiet playing, and independent 8x and
+32x Kaiser-8.6 reconstructions of the 22.05 kHz/2x steel-pickup stress test
+measure -1.49 dBTP (sample peak -1.69 dBFS). It changes no string force, body
+parameter or piezo voltage. The ordinary VU protocol is retained. A VU reading
+above zero is a loudness reference, distinct from clipping at digital full
+scale. The portfolio's earlier guard read each sample's power with an 80 ms
+attack and its knee centred at -2 VU, so a chord's attack set its gain: the
+median four-note chord read 0.2-0.4 dB quieter at velocity 127 than at 110 on
+the microphones, and the gut lyre's 0.8 dB quieter than at 90. Through this one
+it rises 1.7-2.4 dB from velocity 90 to 127 on the lyre harps and 0.6-1.9 dB on
+the gut lyre, whose plucks gain only 1.8 dB there unguarded. Quiet playing
+retains nominal unity gain without extra pre/post scaling. In the original
+guard calibration, single notes read within 0.3 dB of their own level but for
+the loudest strings at full velocity (up to 2.1 dB lower), and the hardest
+chords read -1.6 VU or less. The look-ahead delays the output by 2 ms rounded
+down to 4 samples (88 at 44.1 kHz, 96 at 48 kHz). The circuit alignment
+remains seven engine samples, rounded up to whole host samples by the
+Performer. The earlier 0.12.5 output audit (before `kTruePeakLimiter` replaced
+the ±0.6 dB reserve) and its limits are described in
 [output headroom validation](Docs/validation/output-headroom-2026-11-08.md).
 
 **Cost.** The 16-string steel lyre harp (32 waveguides, 234 modes, seven bar bends

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DspMath.h"
-#include "Pair.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
 #include <cstddef>
@@ -19,32 +19,46 @@
 namespace aculyre::detail
 {
 
+using Double2 = protocodus::dsp::math::Double2;
+using protocodus::dsp::math::MulAdd;
+using protocodus::dsp::math::MulSub;
+
 // Four floats as one 128-bit vector with natural 4-byte scalar alignment so
 // heap-allocated state stays within the 8-byte alignment ceiling.
 #if defined(__GNUC__) || defined(__clang__)
 typedef float Float4 __attribute__((vector_size(16), aligned(4), may_alias));
 typedef float Float2 __attribute__((vector_size(8), aligned(4), may_alias));
-inline Pair widenLo(Float4 v) noexcept
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+inline Double2 widenLo(Float4 v) noexcept
 {
-    return __builtin_convertvector(__builtin_shufflevector(v, v, 0, 1), Pair);
+    return { __builtin_convertvector(__builtin_shufflevector(v, v, 0, 1), Double2::Lanes) };
 }
-inline Pair widenHi(Float4 v) noexcept
+inline Double2 widenHi(Float4 v) noexcept
 {
-    return __builtin_convertvector(__builtin_shufflevector(v, v, 2, 3), Pair);
+    return { __builtin_convertvector(__builtin_shufflevector(v, v, 2, 3), Double2::Lanes) };
 }
-inline Float4 packFloat4(Pair lo, Pair hi) noexcept
+inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
 {
-    return __builtin_shufflevector(__builtin_convertvector(lo, Float2),
-                                   __builtin_convertvector(hi, Float2), 0, 1, 2, 3);
+    return __builtin_shufflevector(__builtin_convertvector(lo.v, Float2),
+                                   __builtin_convertvector(hi.v, Float2), 0, 1, 2, 3);
 }
+#else
+inline Double2 widenLo(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[0]), static_cast<double>(v[1])); }
+inline Double2 widenHi(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[2]), static_cast<double>(v[3])); }
+inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
+{
+    return Float4 { static_cast<float>(lo[0]), static_cast<float>(lo[1]),
+                    static_cast<float>(hi[0]), static_cast<float>(hi[1]) };
+}
+#endif
 // widenLo() and widenHi() at once: one conversion of all four, which GCC
 // turns into two cvtps2pd where it converts each half a float at a time.
-inline void widen(Float4 v, Pair& lo, Pair& hi) noexcept
+inline void widen(Float4 v, Double2& lo, Double2& hi) noexcept
 {
     typedef double Double4Wide __attribute__((vector_size(32), aligned(8)));
     const Double4Wide d = __builtin_convertvector(v, Double4Wide);
-    lo = Pair { d[0], d[1] };
-    hi = Pair { d[2], d[3] };
+    lo = Double2::Of(d[0], d[1]);
+    hi = Double2::Of(d[2], d[3]);
 }
 #else
 struct Float4
@@ -55,14 +69,14 @@ struct Float4
     Float4& operator+=(Float4 o) noexcept { return *this = *this + o; }
     float operator[](int i) const noexcept { return v[i]; }
 };
-inline Pair widenLo(Float4 v) noexcept { return Pair { static_cast<double>(v[0]), static_cast<double>(v[1]) }; }
-inline Pair widenHi(Float4 v) noexcept { return Pair { static_cast<double>(v[2]), static_cast<double>(v[3]) }; }
-inline Float4 packFloat4(Pair lo, Pair hi) noexcept
+inline Double2 widenLo(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[0]), static_cast<double>(v[1])); }
+inline Double2 widenHi(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[2]), static_cast<double>(v[3])); }
+inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
 {
     return Float4 { static_cast<float>(lo[0]), static_cast<float>(lo[1]),
                     static_cast<float>(hi[0]), static_cast<float>(hi[1]) };
 }
-inline void widen(Float4 v, Pair& lo, Pair& hi) noexcept
+inline void widen(Float4 v, Double2& lo, Double2& hi) noexcept
 {
     lo = widenLo(v);
     hi = widenHi(v);
@@ -135,8 +149,8 @@ static_assert(alignof(ModeBank) <= 8, "ModeBank must fit within the 8-byte heap 
 
 template <int width>
 inline void stepPart(ModeBank& bank, const std::size_t* coords, const ModeBank::BarVector& force,
-                     int begin, int end, Pair (&accLeft)[ModeBank::lanes / 2],
-                     Pair (&accRight)[ModeBank::lanes / 2]) noexcept
+                     int begin, int end, Double2 (&accLeft)[ModeBank::lanes / 2],
+                     Double2 (&accRight)[ModeBank::lanes / 2]) noexcept
 {
     const float* sh0 = width > 0 ? bank.shape[coords[0]].data() + begin : nullptr;
     const Float4 f0 = width > 0 ? splatFloat4(static_cast<float>(force[coords[0]])) : splatFloat4(0.0f);
@@ -175,40 +189,40 @@ inline void stepPart(ModeBank& bank, const std::size_t* coords, const ModeBank::
         if constexpr (width > 8) { const Float4* const p = float4s(sh8); sh8 += ModeBank::lanes; sumF0 += p[0] * f8; sumF1 += p[1] * f8; }
         if constexpr (width > 9) { const Float4* const p = float4s(sh9); sh9 += ModeBank::lanes; sumF0 += p[0] * f9; sumF1 += p[1] * f9; }
 
-        const Pair sum0 = widenLo(sumF0);
-        const Pair sum1 = widenHi(sumF0);
-        const Pair sum2 = widenLo(sumF1);
-        const Pair sum3 = widenHi(sumF1);
+        const Double2 sum0 = widenLo(sumF0);
+        const Double2 sum1 = widenHi(sumF0);
+        const Double2 sum2 = widenLo(sumF1);
+        const Double2 sum3 = widenHi(sumF1);
 
         ModeBank::Group& g = *gp++;
-        Pair* const s1 = pairs(g.s1.data());
-        Pair* const s2 = pairs(g.s2.data());
-        const Pair* const a1 = pairs(g.a1.data());
-        const Pair* const a2 = pairs(g.a2.data());
-        const Pair* const toLeft = pairs(g.left.data());
-        const Pair* const toRight = pairs(g.right.data());
         Float4* const s1f = float4s(g.s1Float.data());
 
-        const Pair y0 = sum0 + s1[0], y1 = sum1 + s1[1], y2 = sum2 + s1[2], y3 = sum3 + s1[3];
-        const Pair n0 = s2[0] - a1[0] * y0, n1 = s2[1] - a1[1] * y1, n2 = s2[2] - a1[2] * y2, n3 = s2[3] - a1[3] * y3;
-        s2[0] = -sum0 - a2[0] * y0;
-        s2[1] = -sum1 - a2[1] * y1;
-        s2[2] = -sum2 - a2[2] * y2;
-        s2[3] = -sum3 - a2[3] * y3;
-        s1[0] = n0;
-        s1[1] = n1;
-        s1[2] = n2;
-        s1[3] = n3;
+        const Double2 y0 = sum0 + Double2::Load(g.s1.data());
+        const Double2 y1 = sum1 + Double2::Load(g.s1.data() + 2);
+        const Double2 y2 = sum2 + Double2::Load(g.s1.data() + 4);
+        const Double2 y3 = sum3 + Double2::Load(g.s1.data() + 6);
+        const Double2 n0 = MulSub(Double2::Load(g.s2.data()), Double2::Load(g.a1.data()), y0);
+        const Double2 n1 = MulSub(Double2::Load(g.s2.data() + 2), Double2::Load(g.a1.data() + 2), y1);
+        const Double2 n2 = MulSub(Double2::Load(g.s2.data() + 4), Double2::Load(g.a1.data() + 4), y2);
+        const Double2 n3 = MulSub(Double2::Load(g.s2.data() + 6), Double2::Load(g.a1.data() + 6), y3);
+        MulSub(-sum0, Double2::Load(g.a2.data()), y0).Store(g.s2.data());
+        MulSub(-sum1, Double2::Load(g.a2.data() + 2), y1).Store(g.s2.data() + 2);
+        MulSub(-sum2, Double2::Load(g.a2.data() + 4), y2).Store(g.s2.data() + 4);
+        MulSub(-sum3, Double2::Load(g.a2.data() + 6), y3).Store(g.s2.data() + 6);
+        n0.Store(g.s1.data());
+        n1.Store(g.s1.data() + 2);
+        n2.Store(g.s1.data() + 4);
+        n3.Store(g.s1.data() + 6);
         s1f[0] = packFloat4(n0, n1);
         s1f[1] = packFloat4(n2, n3);
-        accLeft[0] += toLeft[0] * y0;
-        accLeft[1] += toLeft[1] * y1;
-        accLeft[2] += toLeft[2] * y2;
-        accLeft[3] += toLeft[3] * y3;
-        accRight[0] += toRight[0] * y0;
-        accRight[1] += toRight[1] * y1;
-        accRight[2] += toRight[2] * y2;
-        accRight[3] += toRight[3] * y3;
+        accLeft[0] = MulAdd(accLeft[0], Double2::Load(g.left.data()), y0);
+        accLeft[1] = MulAdd(accLeft[1], Double2::Load(g.left.data() + 2), y1);
+        accLeft[2] = MulAdd(accLeft[2], Double2::Load(g.left.data() + 4), y2);
+        accLeft[3] = MulAdd(accLeft[3], Double2::Load(g.left.data() + 6), y3);
+        accRight[0] = MulAdd(accRight[0], Double2::Load(g.right.data()), y0);
+        accRight[1] = MulAdd(accRight[1], Double2::Load(g.right.data() + 2), y1);
+        accRight[2] = MulAdd(accRight[2], Double2::Load(g.right.data() + 4), y2);
+        accRight[3] = MulAdd(accRight[3], Double2::Load(g.right.data() + 6), y3);
     }
 }
 
@@ -282,8 +296,8 @@ inline void pullOnBarDirect(const ModeBank& bank, const std::size_t* list, int b
 
     const auto reduce = [] (Float4 a, Float4 b) noexcept
     {
-        const Pair lo = widenLo(a) + widenHi(a);
-        const Pair hi = widenLo(b) + widenHi(b);
+        const Double2 lo = widenLo(a) + widenHi(a);
+        const Double2 hi = widenLo(b) + widenHi(b);
         return (lo[0] + lo[1]) + (hi[0] + hi[1]);
     };
     pull[list[0]] = reduce(c0v0, c0v1);
@@ -363,8 +377,8 @@ inline void runModesMixedPull(const ModeBank& bank, const int (&bounds)[4], Mode
     }
     for (std::size_t c = 0; c < ModeBank::barCoordinates; ++c)
     {
-        const Pair lo = widenLo(lanePull[c][0]) + widenHi(lanePull[c][0]);
-        const Pair hi = widenLo(lanePull[c][1]) + widenHi(lanePull[c][1]);
+        const Double2 lo = widenLo(lanePull[c][0]) + widenHi(lanePull[c][0]);
+        const Double2 hi = widenLo(lanePull[c][1]) + widenHi(lanePull[c][1]);
         pull[c] = (lo[0] + lo[1]) + (hi[0] + hi[1]);
     }
 }
@@ -374,8 +388,8 @@ inline void runModes(ModeBank& bank, const ModeBank::BarVector& force, double& l
 {
     constexpr int vectors = ModeBank::lanes / 2;
     const int bounds[4] { 0, bank.evenEnd, bank.oddEnd, bank.count };
-    Pair accLeft[vectors] { splat(0.0), splat(0.0), splat(0.0), splat(0.0) };
-    Pair accRight[vectors] { splat(0.0), splat(0.0), splat(0.0), splat(0.0) };
+    Double2 accLeft[vectors] { Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0) };
+    Double2 accRight[vectors] { Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0) };
     for (std::size_t part = 0; part < 3; ++part)
     {
         const int begin = bounds[part], end = bounds[part + 1];
@@ -438,43 +452,40 @@ inline void runModes(ModeBank& bank, const ModeBank::BarVector& force, double& l
 // and pull sums stay in registers.
 template <int width>
 inline void stepPartPrecise(ModeBank& bank, const std::size_t* coords, const ModeBank::BarVector& force,
-                            int begin, int end, Pair (&accLeft)[ModeBank::lanes / 2],
-                            Pair (&accRight)[ModeBank::lanes / 2], ModeBank::BarVector& pull) noexcept
+                            int begin, int end, Double2 (&accLeft)[ModeBank::lanes / 2],
+                            Double2 (&accRight)[ModeBank::lanes / 2], ModeBank::BarVector& pull) noexcept
 {
     constexpr int slots = width > 0 ? width : 1;
-    Pair f[slots], partPull[slots];
+    Double2 f[slots], partPull[slots];
     for (int n = 0; n < slots; ++n)
     {
-        f[n] = splat(n < width ? force[coords[n]] : 0.0);
-        partPull[n] = splat(0.0);
+        f[n] = Double2::Splat(n < width ? force[coords[n]] : 0.0);
+        partPull[n] = Double2::Splat(0.0);
     }
     for (; begin < end; begin += ModeBank::lanes)
     {
-        Pair shape[slots][4];
-        Pair sum[4] { splat(0.0), splat(0.0), splat(0.0), splat(0.0) };
+        Double2 shape[slots][4];
+        Double2 sum[4] { Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0) };
         for (int n = 0; n < width; ++n)
         {
             const Float4* const p = float4s(bank.shape[coords[n]].data() + begin);
             widen(p[0], shape[n][0], shape[n][1]);
             widen(p[1], shape[n][2], shape[n][3]);
             for (int v = 0; v < 4; ++v)
-                sum[v] += shape[n][v] * f[n];
+                sum[v] = MulAdd(sum[v], shape[n][v], f[n]);
         }
         ModeBank::Group& g = bank.groups[static_cast<std::size_t>(begin / ModeBank::lanes)];
-        Pair* const s1 = pairs(g.s1.data());
-        Pair* const s2 = pairs(g.s2.data());
-        const Pair* const a1 = pairs(g.a1.data());
-        const Pair* const a2 = pairs(g.a2.data());
-        const Pair* const toLeft = pairs(g.left.data());
-        const Pair* const toRight = pairs(g.right.data());
+        Double2 s1[4];
         for (int v = 0; v < 4; ++v)
         {
-            const Pair y = sum[v] + s1[v];
-            const Pair next = s2[v] - a1[v] * y;
-            s2[v] = -sum[v] - a2[v] * y;
+            const std::size_t off = static_cast<std::size_t>(2 * v);
+            const Double2 y = sum[v] + Double2::Load(g.s1.data() + off);
+            const Double2 next = MulSub(Double2::Load(g.s2.data() + off), Double2::Load(g.a1.data() + off), y);
+            MulSub(-sum[v], Double2::Load(g.a2.data() + off), y).Store(g.s2.data() + off);
+            next.Store(g.s1.data() + off);
             s1[v] = next;
-            accLeft[v] += toLeft[v] * y;
-            accRight[v] += toRight[v] * y;
+            accLeft[v] = MulAdd(accLeft[v], Double2::Load(g.left.data() + off), y);
+            accRight[v] = MulAdd(accRight[v], Double2::Load(g.right.data() + off), y);
         }
         // Kept current for the Float4 kernels' pull when a pluck wakes the
         // strings.
@@ -482,14 +493,15 @@ inline void stepPartPrecise(ModeBank& bank, const std::size_t* coords, const Mod
         s1f[0] = packFloat4(s1[0], s1[1]);
         s1f[1] = packFloat4(s1[2], s1[3]);
         for (int n = 0; n < width; ++n)
-            partPull[n] += (shape[n][0] * s1[0] + shape[n][1] * s1[1]) + (shape[n][2] * s1[2] + shape[n][3] * s1[3]);
+            partPull[n] += MulAdd(shape[n][0] * s1[0], shape[n][1], s1[1])
+                         + MulAdd(shape[n][2] * s1[2], shape[n][3], s1[3]);
     }
     for (int n = 0; n < width; ++n)
         pull[coords[n]] += partPull[n][0] + partPull[n][1];
 }
 
 // runModes() with the force on each mode and its pull on the bar summed in
-// double precision, two modes to a vector (`Pair`); process() runs it once
+// double precision, two modes to a vector (`Double2`); process() runs it once
 // the strings have died away. The modes go on holding the bar's static
 // preload while everything else decays, and Float4's rounding is relative to
 // that, not to the tail: it stops shrinking at about 1e-7 of the preload and
@@ -504,8 +516,8 @@ inline void runModesPrecise(ModeBank& bank, const ModeBank::BarVector& force, do
 {
     constexpr int vectors = ModeBank::lanes / 2;
     const int bounds[4] { 0, bank.evenEnd, bank.oddEnd, bank.count };
-    Pair accLeft[vectors] { splat(0.0), splat(0.0), splat(0.0), splat(0.0) };
-    Pair accRight[vectors] { splat(0.0), splat(0.0), splat(0.0), splat(0.0) };
+    Double2 accLeft[vectors] { Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0) };
+    Double2 accRight[vectors] { Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0), Double2::Splat(0.0) };
     pull.fill(0.0);
     for (std::size_t part = 0; part < 3; ++part)
     {

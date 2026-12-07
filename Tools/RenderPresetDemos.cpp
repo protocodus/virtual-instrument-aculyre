@@ -89,10 +89,9 @@ int main(int argc, char** argv)
 
     demos::Instrument instrument;
     instrument.name = "Aculyre";
-    // The output stage's limiter holds every sample at -1.5 dBFS and the
-    // Performer's final reserve takes 0.6 dB off that (AculyrePerformer.h);
-    // the margin is the float rounding of that last gain.
-    instrument.ceiling = protocodus::OutputStage<2>::kCeiling * aculyre::Performer::finalHeadroomGain * (1.0f + 1.0e-6f);
+    // The output stage's limiter (kTruePeakLimiter) holds every sample at
+    // -1.5 dBFS; the small margin covers float rounding.
+    instrument.ceiling = protocodus::OutputStage<2>::kCeiling * (1.0f + 1.0e-6f);
     std::vector<int> presetFor;
     if (more)
         for (const auto& showcase : showcases)

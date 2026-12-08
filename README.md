@@ -53,6 +53,15 @@ reference recording below, dry.
 
 ## Version history
 
+- **0.13.22** (local candidate): the string loops' 1st- and 2nd-order Thiran
+  fractional-delay filters now run in `H(1) = 1` difference form
+  (`tx2 + a1*(tx1 - ty1) + a2*(x - ty2)` / `tx1 + a1*(x - ty1)`), eliminating
+  cancelling-term rounding impulses during quiet pitch bends and tension-glide
+  retunes (re-using `ProtocodusDSP` v0.26.0 pin `2fcb6b8`). Across the README
+  demos, Gut Lyre changes by at most -121.6 dBFS peak (-151.8 dBFS RMS) and
+  Nylon Lyre Harp by -138.5 dBFS peak (-153.3 dBFS RMS); Lyre Harp and the
+  More demos are bit-identical.
+
 - **0.13.21** (local candidate): stiff-string plucks now follow Woodhouse's
   static compliance `1 / (1 + B n^2)` at fixed applied force
   (`PickBendingProfile.h`, `PluckRelease.h`), the owner's choice on an A/B/C

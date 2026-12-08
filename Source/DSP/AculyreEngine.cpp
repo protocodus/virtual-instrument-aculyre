@@ -801,8 +801,8 @@ struct Loop
     double freeStep() noexcept
     {
         const double x = readTap();
-        double y = firstOrderThiran ? thiranA1 * x + tx1 - thiranA1 * ty1
-                                    : thiranA2 * x + thiranA1 * tx1 + tx2 - thiranA1 * ty1 - thiranA2 * ty2;
+        double y = firstOrderThiran ? tx1 + thiranA1 * (x - ty1)
+                                    : tx2 + thiranA1 * (tx1 - ty1) + thiranA2 * (x - ty2);
         tx2 = tx1;
         tx1 = x;
         ty2 = ty1;
@@ -1173,9 +1173,9 @@ struct LoopFilters
             const Double2 x = Double2::Load(wave + k);
             const Double2 a1 = Double2::Load(&thiranA1[i]), a2 = Double2::Load(&thiranA2[i]);
             const Double2 tx1v = Double2::Load(&tx1[i]), ty1v = Double2::Load(&ty1[i]);
-            const Double2 y = math::MulSub(
-                math::MulSub(math::MulAdd(a2 * x, a1, tx1v) + Double2::Load(&tx2[i]), a1, ty1v),
-                a2, Double2::Load(&ty2[i]));
+            const Double2 y = math::MulAdd(
+                math::MulAdd(Double2::Load(&tx2[i]), a1, tx1v - ty1v),
+                a2, x - Double2::Load(&ty2[i]));
             tx1v.Store(&tx2[i]);
             x.Store(&tx1[i]);
             ty1v.Store(&ty2[i]);
@@ -1195,12 +1195,12 @@ struct LoopFilters
                 const Double2 tx20 = Double2::Load(&tx2[i]), tx21 = Double2::Load(&tx2[i + 2]);
                 const Double2 ty10 = Double2::Load(&ty1[i]), ty11 = Double2::Load(&ty1[i + 2]);
                 const Double2 ty20 = Double2::Load(&ty2[i]), ty21 = Double2::Load(&ty2[i + 2]);
-                const Double2 y0 = math::MulSub(
-                    math::MulSub(math::MulAdd(a20 * x0, a10, tx10) + tx20, a10, ty10),
-                    a20, ty20);
-                const Double2 y1 = math::MulSub(
-                    math::MulSub(math::MulAdd(a21 * x1, a11, tx11) + tx21, a11, ty11),
-                    a21, ty21);
+                const Double2 y0 = math::MulAdd(
+                    math::MulAdd(tx20, a10, tx10 - ty10),
+                    a20, x0 - ty20);
+                const Double2 y1 = math::MulAdd(
+                    math::MulAdd(tx21, a11, tx11 - ty11),
+                    a21, x1 - ty21);
                 tx10.Store(&tx2[i]);
                 tx11.Store(&tx2[i + 2]);
                 x0.Store(&tx1[i]);
@@ -1229,8 +1229,8 @@ struct LoopFilters
                     const auto i = static_cast<std::size_t>(j);
                     const double x = wave[j];
                     const double a1 = thiranA1[i], a2 = thiranA2[i];
-                    const double y = firstOrderThiran[i] ? a1 * x + tx1[i] - a1 * ty1[i]
-                        : a2 * x + a1 * tx1[i] + tx2[i] - a1 * ty1[i] - a2 * ty2[i];
+                    const double y = firstOrderThiran[i] ? tx1[i] + a1 * (x - ty1[i])
+                        : tx2[i] + a1 * (tx1[i] - ty1[i]) + a2 * (x - ty2[i]);
                     tx2[i] = tx1[i]; tx1[i] = x;
                     ty2[i] = ty1[i]; ty1[i] = y;
                     wave[j] = y;

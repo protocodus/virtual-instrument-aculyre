@@ -26,8 +26,8 @@ that render (see Build).
 
 | # | Preset | Demo | Length | Peak |
 | --- | --- | --- | --- | --- |
-| 1 | Lyre Harp | [01-lyre-harp.wav](Docs/audio/01-lyre-harp.wav) | 12.0 s | -8.5 dBFS |
-| 2 | Nylon Lyre Harp | [02-nylon-lyre-harp.wav](Docs/audio/02-nylon-lyre-harp.wav) | 11.9 s | -10.4 dBFS |
+| 1 | Lyre Harp | [01-lyre-harp.wav](Docs/audio/01-lyre-harp.wav) | 12.0 s | -8.6 dBFS |
+| 2 | Nylon Lyre Harp | [02-nylon-lyre-harp.wav](Docs/audio/02-nylon-lyre-harp.wav) | 11.9 s | -10.5 dBFS |
 | 3 | Gut Lyre | [03-gut-lyre.wav](Docs/audio/03-gut-lyre.wav) | 9.8 s | -6.7 dBFS |
 
 <!-- audio-demos-end -->
@@ -52,6 +52,14 @@ nylon harp, one phrase on all three presets side by side, and the A4 of the
 reference recording below, dry.
 
 ## Version history
+
+- **0.13.21** (local candidate): stiff-string plucks now follow Woodhouse's
+  static compliance `1 / (1 + B n^2)` at fixed applied force
+  (`PickBendingProfile.h`, `PluckRelease.h`), the owner's choice on an A/B/C
+  listening set against 0.13.17 and 0.13.20 ([decisions](Docs/decisions.md)).
+  The cell-integrated screened corner response rounds the sharpest high-partial
+  transient edge on stiff bass plucks and rapid re-plucks without altering the
+  release time `tau`, DC balance, or bridge-force continuity.
 
 - **0.13.20** (source candidate): loud chords peak up to 0.6 dB higher now
   that the redundant ±0.6 dB output trim/reserve is removed and

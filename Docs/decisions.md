@@ -3,6 +3,71 @@
 Accepted choices and listening verdicts, newest first. A direction chosen by
 ear is recorded as chosen by ear.
 
+## 2026-12-08: stiff-string pick bending compliance (0.13.21), owner's choice on an A/B/C set
+
+**What was decided.** Whether to ship the Wave 2 engine (`0.13.20`) and whether
+to add Woodhouse's stiff-string static compliance `q_n / q_n,flex = 1 / (1 + B n^2)`
+at fixed applied force (*Acta Acustica* 90 (2004), §3.1) to Aculyre's point
+pluck release (`Source/DSP/PickBendingProfile.h`, `Source/DSP/PluckRelease.h`).
+
+| Letter | Version / Ref | Description |
+| --- | --- | --- |
+| A | `0.13.17` (`cda1d52`) | Pre-Wave-2 shipping engine immediately before `External/ProtocodusDSP` (legacy room, legacy piezo preamp, local SIMD/decimator, `OutputStage` with `±0.6 dB` reserve). |
+| B | `0.13.20` (`fb40beb`) | Wave 2 engine (`ProtocodusDSP v0.25.0`: shared `LongCaptureRoom`, `PiezoPreamp`, `Double2`, `IntegerFactorDecimator`, `OutputStage` at `-1.5 dBFS` without `±0.6 dB` reserve). |
+| C | `0.13.21` (`B` + `PickBendingProfile`) | `B` with Woodhouse `1 / (1 + B n^2)` stiff-string static compliance integrated over each travelling velocity cell (`PickBendingProfile.h`, `PluckRelease.h::applyStiffBending`, and `releaseUnloading()` receiving the `t = 0` periodic one-pole offset). The listening test rendered the `sigma = 1e-9` substepped form; shipping `0.13.21` replaces that with the closed-form periodic Laplace (`sigma = 0`) cell integral so note-on stays O(count) with no U12 CPU spike. |
+
+Because `A -> B` changes the Wave 2 engine while `B -> C` isolates only the
+Woodhouse `1 / (1 + B n^2)` pick-bending compliance ("Change one thing"), the
+`C` choice over `B` rests on the `B <-> C` comparison (while `C` over `A`
+additionally accepts `B`'s Wave 2 changes). Because Aculyre already solves the
+full 10-DOF coupled bridge bar against `ModeBank` and all `2 x 27` string ports
+(`immediateMobility`, `stringImpedance`, `solve`, `saddleRotation`), no
+`bridgeAdmittance`/`bridgeFeedback` approximation or unmeasured bridge-coupling
+constants were added.
+
+Rendered through each version's shipping `aculyre::Performer` at `48000 Hz`,
+`oversampling = 1`, `blockSize = 64`, fixed PRNG seed, 24-bit stereo WAV, on
+Preset `0` (**Lyre Harp**, steel wire, `B` in `[1.4e-4, 2.75e-4]`) with Bright
+Nail Harp playing controls (`Technique::Nail`, `levers = true`,
+`pluckPosition = 0.19`, `normalShare = sin^2(35 deg)`, `release = 0.8`,
+`mute = 0.0`, `sympathy = 1.0`, `room = 0.30`, `width = 1.10`, `piezo = 0.0`,
+`volume = 1.0`) over a 10.000 s phrase (bass plucks, high steel plucks, rapid
+re-plucks, and a sustain-held arpeggio), matched on whole-file RMS to `B`
+(`-20.1112 dBFS`):
+
+| Letter | Raw RMS (dBFS) | Raw Peak (dBFS) | Trim Applied | Matched Peak (dBFS) | Null vs `B` RMS / Peak (dBFS) |
+| --- | --- | --- | --- | --- | --- |
+| A | `-20.6129` | `-2.1000` | `+0.5018 dB` | `-1.5982` | `-34.9315` / `-16.9683` |
+| B | `-20.1112` | `-1.5011` | `+0.0000 dB` | `-1.5011` | — |
+| C | `-20.1074` | `-1.5293` | `-0.0038 dB` | `-1.5331` | `-59.3929` / `-22.2683` |
+
+**What the measurements said.** `Aculyre.RealismPhysics` verifies that across
+`B in {0.0, 0.00025, 0.002}` and `tau in {0.0, 0.5, 4.0}`, stiff-string bending
+introduces no DC velocity (`|dc| < 1e-11`), preserves bridge-force continuity
+at release (`|wave[0] + unloading.first - high| < 1e-5` for `tau > 0`), and
+matches the Woodhouse `1 / (1 + B n^2)` harmonic screening law across
+harmonics `1..12` within `< 5.0e-5`. On the level-matched listening phrase,
+`C` trims `12–20 kHz` energy by `-0.189 dB` on high steel plucks and subtly
+rounds the sharpest high-partial transient edge on bass attacks and rapid
+re-plucks (`-22.27 dBFS` null peak vs `B`). With the closed-form periodic
+Laplace integration, `Aculyre.CpuBudget` passes with zero U12 warnings
+(worst blocks `6.5%`, `6.6%`, `4.5%` on the steel, nylon, and gut stress
+phrases, under the `10%` ceiling). All 20 CTest suites (`unit`, `audio`, `perf`)
+and `AculyreDSPCxx17` (`-fno-exceptions -fno-rtti -fno-builtin`, zero
+`<cmath>`/`<complex>`/libm symbols) pass.
+
+**Verdict.** The owner listened to the A/B/C set and chose **C** by ear
+(2026-12-08).
+
+**What it licenses.** Shipping the Wave 2 engine (`LongCaptureRoom`,
+`PiezoPreamp`, and the `-1.5 dBFS` `kTruePeakLimiter` ceiling without the
+`±0.6 dB` reserve, closing the pending listening review on `0.13.20` below)
+together with Woodhouse `1 / (1 + B n^2)` stiff-string pick-bending compliance
+(`PickBendingProfile.h`, `PluckRelease.h::applyStiffBending`) in `0.13.21`. The
+choice among A, B, and C is by ear (with `B <-> C` isolating the bending
+addition); it adds no fitted constants beyond the `sigma = 0` point-pluck
+geometry already inherent to Aculyre.
+
 ## 2026-12-07: retire the 0.12.5 ±0.6 dB output reserve in favour of kTruePeakLimiter (0.13.20 candidate)
 
 **What was decided.** Retired the explicit `+0.6 dB` pre-stage trim and

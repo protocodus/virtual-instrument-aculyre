@@ -3856,6 +3856,8 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         const double low = -0.5 * waveSpeed * amplitude / (length - pluckPoint);
         const double tau = planeRelease * sampleRate_;
         const int count = detail::releasedPluck(wave, period, position, high, low, tau);
+        const double stiffStartOffset = detail::applyStiffBending(wave, period, position, high, low, tau,
+                                                                  voice.inharmonicity);
         // The held triangle has zero mean slope. Remove only accumulated
         // floating-point residue; the continuous release itself preserves DC.
         double mean = 0.0;
@@ -3881,7 +3883,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         // body held that force's whole deflection before the pluck and feels
         // it unload as the slip lets go (PluckRelease.h), so the bridge
         // force runs on from the held one without a step.
-        const auto unloading = detail::releaseUnloading(period, position, high, low, tau);
+        const auto unloading = detail::releaseUnloading(period, position, high, low, tau, stiffStartOffset);
         if (unloading.first != 0.0)
         {
             loop.unloading += unloading.first;

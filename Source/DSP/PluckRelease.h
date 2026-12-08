@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PickBendingProfile.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
@@ -70,6 +71,18 @@ int releasedPluck(std::array<double, capacity>& wave, double period, double posi
     return count;
 }
 
+// Woodhouse's stiff-string static compliance (Acta Acustica 90 (2004), §3.1):
+// at the same applied force, each harmonic n of the released wave scales by
+// 1 / (1 + B n^2) without changing the separately authored slip time tau or
+// the total static saddle reaction. Returns the periodic steady-state offset at
+// t = 0 for releaseUnloading().
+template<std::size_t capacity>
+inline double applyStiffBending(std::array<double, capacity>& wave, double period, double position,
+                                double high, double low, double tau, double inharmonicity) noexcept
+{
+    return pickBending::applyPointPluckBending(wave, period, position, high, low, tau, inharmonicity);
+}
+
 // Before the pluck the string was held, at `high`, not playing the period:
 // the causal one-pole is the periodic one above plus
 // (high - releasedStart) e^(-t / tau), which arrives at the bridge once and
@@ -82,11 +95,11 @@ struct ReleaseUnloading
 };
 
 inline ReleaseUnloading releaseUnloading(double period, double position, double high, double low,
-                                         double tau) noexcept
+                                         double tau, double stiffStartOffset = 0.0) noexcept
 {
     if (tau <= 0.0)
         return {};
-    return { (high - releasedStart(period, position, high, low, tau)) * tau
+    return { (high - (releasedStart(period, position, high, low, tau) + stiffStartOffset)) * tau
                  * (-protocodus::dsp::math::Expm1(-1.0 / tau)),
              protocodus::dsp::math::Exp(-1.0 / tau) };
 }

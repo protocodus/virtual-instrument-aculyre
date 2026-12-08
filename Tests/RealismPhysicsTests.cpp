@@ -119,6 +119,39 @@ int main()
                   "release amplitude and phase follow the continuous one-pole law");
         }
     }
+    // Woodhouse stiff-string static compliance: at the same applied force,
+    // harmonic n scales by 1/(1 + B n^2) without altering tau, DC balance, or
+    // bridge-force continuity at release.
+    for (double B : { 0.0, 0.00025, 0.002 })
+        for (double tau : { 0.0, 0.5, 4.0 })
+        {
+            std::array<double, 512> wave {};
+            const double high = 1.0, low = -point / (1.0 - point);
+            aculyre::detail::releasedPluck(wave, period, point, high, low, tau);
+            const double offset = aculyre::detail::applyStiffBending(wave, period, point, high, low, tau, B);
+            const auto unloading = aculyre::detail::releaseUnloading(period, point, high, low, tau, offset);
+            double dc = 0.0;
+            for (int k = 0; k < 512; ++k)
+                dc += wave[static_cast<std::size_t>(k)];
+            check(std::abs(dc) < 1e-11, "stiff-string bending introduces no DC velocity");
+            if (tau > 0.0)
+                check(std::abs(wave[0] + unloading.first - high) < 1e-5,
+                      "stiff-string release runs on smoothly from the held saddle force");
+            for (int harmonic = 1; harmonic <= 12; ++harmonic)
+            {
+                const double omega = 2.0 * pi * harmonic / period;
+                std::complex<double> measured {};
+                for (int k = 0; k < 512; ++k)
+                    measured += wave[static_cast<std::size_t>(k)]
+                        * std::exp(std::complex<double>(0.0, -omega * (k + 0.5))) / period;
+                const double ideal = (high - low) * std::sin(pi * harmonic * point) / (pi * harmonic);
+                const auto expected = (ideal / (1.0 + B * harmonic * harmonic))
+                                      / std::complex<double>(1.0, omega * tau)
+                                      * (std::sin(0.5 * omega) / (0.5 * omega));
+                check(std::abs(measured - expected) < 5.0e-5,
+                      "stiff-string screening follows Woodhouse 1/(1 + B n^2) law");
+            }
+        }
     // Independent port identities: a coordinate rotation cannot create
     // travelling-wave power and must preserve force/velocity work. Exercise
     // much larger slopes too, so a missing normalization/transpose cannot

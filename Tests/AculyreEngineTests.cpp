@@ -1140,6 +1140,57 @@ int main()
         }
     }
 
+    // The decimator as prepare() builds it, at a 44.1 kHz host, where its
+    // transition is narrowest. A sine goes in on the left and its cosine on
+    // the right, so the sum of the two outputs' squares is the gain squared
+    // on every sample. Measured: 20 kHz passes within 0.001 dB at 2x and 4x,
+    // and the fold from 24.1 kHz up peaks at -90.9 dB at 2x and -90.8 dB at
+    // 4x. The kernel keeps its 31 host samples of delay.
+    {
+        constexpr double host = 44100.0;
+        const auto gainDb = [&] (int factor, double hz)
+        {
+            aculyre::Performer::Decimator decimator;
+            decimator.PrepareSymmetric(factor, aculyre::Performer::decimatorDelay, aculyre::Performer::decimatorBeta,
+                                       aculyre::Performer::decimatorCutoff);
+            const double step = protocodus::dsp::math::kTwoPi * hz / (host * factor);
+            double power = 0.0;
+            constexpr int settle = 64, measured = 1024;
+            long n = 0;
+            for (int i = 0; i < settle + measured; ++i)
+            {
+                for (int k = 0; k < factor; ++k, ++n)
+                    decimator.Push(protocodus::dsp::math::Double2::Of(std::sin(step * n), std::cos(step * n)));
+                const auto out = decimator.Output();
+                if (i >= settle)
+                    power += out[0] * out[0] + out[1] * out[1];
+            }
+            return 10.0 * std::log10(power / measured);
+        };
+        for (int factor : { 2, 4 })
+        {
+            bool flat = true;
+            for (double hz : { 1000.0, 10000.0, 16000.0, 19000.0, 20000.0 })
+                flat = flat && std::abs(gainDb(factor, hz)) < 0.01;
+            check(flat, "the decimator is flat to 20 kHz at 44.1 kHz (within 0.01 dB)");
+            double fold = -400.0;
+            for (double hz = host - 20000.0; hz < 0.5 * host * factor; hz += 100.0)
+                fold = std::max(fold, gainDb(factor, hz));
+            check(fold < -90.0, "the decimator folds nothing above -90 dB into 0-20 kHz at 44.1 kHz");
+        }
+        aculyre::Performer performer;
+        performer.prepare(host, 1);
+        const int direct = performer.latency() - aculyre::AculyreEngine::latencySamples;
+        for (int factor : { 2, 4 })
+        {
+            performer.prepare(host, factor);
+            check(performer.oversampling() == factor
+                      && performer.latency()
+                             == direct + 31 + (aculyre::AculyreEngine::latencySamples + factor - 1) / factor,
+                  "the decimator keeps its 31 samples of delay at 2x and 4x");
+        }
+    }
+
     // At 1x the microphones' top octave stays near the 4x sound: each mode's
     // sound is its own bilinear acceleration. A first difference of the
     // modes' velocity left 10 to 16 kHz 3.4 to 3.6 dB below 4x on the three

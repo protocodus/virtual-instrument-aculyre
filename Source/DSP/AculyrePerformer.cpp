@@ -40,7 +40,7 @@ void Performer::prepare(double sampleRate, int oversampling)
     factor_ = 1;
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
         factor_ *= 2;
-    decimator_.PrepareSymmetric(factor_, decimatorDelay);
+    decimator_.PrepareSymmetric(factor_, decimatorDelay, decimatorBeta, decimatorCutoff);
     alignmentSamples_ = (factor_ - AculyreEngine::latencySamples % factor_) % factor_;
     alignment_ = {};
     alignmentCursor_ = 0;

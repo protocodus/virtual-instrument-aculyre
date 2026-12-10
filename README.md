@@ -53,6 +53,16 @@ reference recording below, dry.
 
 ## Version history
 
+- **0.13.23** (source candidate): at 2x and 4x oversampling the output
+  decimator is now flat to 20 kHz at 44.1 kHz hosts, where it was 1.1 dB
+  down at 19 kHz and 7.6 dB at 20 kHz. It is the kernel chosen for Ceres
+  (cutoff .5 of the host rate, Kaiser beta 9.04 from Kaiser's formulas for a
+  20 kHz to fs - 20 kHz transition), with the same 31-sample latency, and
+  folds at most -90.8 dB into 0-20 kHz. A measured correction, not a by-ear
+  choice: on a koto phrase through the same kernels the two differ by a
+  signal 61 dB under the music. 1x is unchanged, so every demo is
+  byte-identical.
+
 - **0.13.22** (local candidate): the string loops' 1st- and 2nd-order Thiran
   fractional-delay filters now run in `H(1) = 1` difference form
   (`tx2 + a1*(tx1 - ty1) + a2*(x - ty2)` / `tx1 + a1*(x - ty1)`), eliminating

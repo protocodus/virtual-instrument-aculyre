@@ -3,6 +3,7 @@
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
@@ -56,6 +57,8 @@ constexpr double yokeRoundTripGain = 0.9995;
 // pitch bend: ceil(192000 / 13.75) = 13964 samples. The old 8192-sample
 // rings covered only unbent A0, and its bent pluck wrote past pluckWave.
 constexpr int delayCapacity = 16384;
+using History = protocodus::dsp::filters::WaveguideHistory<delayCapacity>;
+using LineTuning = protocodus::dsp::filters::WaveguideLineTuning;
 // The keys an artificial string plays past the instrument's own: the 88 of a
 // piano, A0 to C8 (owner, 2026-10-31).
 constexpr int lowestKey = 21;
@@ -83,7 +86,6 @@ using filters::BendingLossRate;
 using filters::DesignBendingLoss;
 using filters::DesignConstantLoss;
 using filters::LossSectionDesign;
-using filters::StretchedPartial;
 using filters::UnitDcSection;
 
 // Dispersion as `stages` identical first-order allpass sections (Rauhala and
@@ -97,36 +99,10 @@ using filters::UnitDcSection;
 // 21st fell 10 to 95 cents flat. Where partials past the 12th fall below
 // 5 kHz (strings under about 417 Hz), two to four second-order sections are
 // fitted with the first-order coefficient to every one of them
-// (refineDispersion).
-struct DispersionDesign
-{
-    int stages { 1 };
-    double coefficient { 0.0 };
-    double worstCents { 0.0 };
-    // Second-order sections (c2 + c1 z^-1 + z^-2) / (1 + c1 z^-1 + c2 z^-2),
-    // as { c1, c2 }; `pairs` of them are in use.
-    int pairs { 0 };
-    std::array<std::array<double, 2>, dispersionPairs> pair {};
-};
-
+// (designDispersion).
 using filters::FirstOrderAllpassLag;
-using filters::StringDispersionErrors;
-
-// Reserve space in the line for the Thiran section and the loss filters.
-constexpr double minimumDispersionDelay = 8.0;
-
-// The fit's parameters: the first-order coefficient, then each second-order
-// section's pole radius and angle.
-using DispersionFit = std::array<double, 1 + 2 * dispersionPairs>;
-constexpr int maxFittedPartials = 64;
-
-double worstOf(const std::array<double, maxFittedPartials>& cents, int partials) noexcept
-{
-    double worst = 0.0;
-    for (int n = 2; n <= partials; ++n)
-        worst = std::max(worst, math::Abs(cents[static_cast<std::size_t>(n - 2)]));
-    return worst;
-}
+using DispersionDesign = filters::StringDispersionDesign;
+static_assert(dispersionPairs == DispersionDesign::maxPairs);
 
 // Two sections start near 1.25 and 2.5 kHz, 800 Hz wide (where a steel G3's
 // fit settles), and hold the steel lyre harp's strings within 2 cents. Where
@@ -137,85 +113,18 @@ double worstOf(const std::array<double, maxFittedPartials>& cents, int partials)
 // with three, the nylon G3 6.3 and 1.4. Fitted from scratch, a third section
 // settled at 0 Hz and left the D3 33 cents off. The design is kept only where
 // it beats the first-order one.
-DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fundamental,
-                                  double inharmonicity, double sampleRate) noexcept
-{
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    // The partials whose stretched frequency is below the band's top.
-    const double top = std::min(5000.0, 0.2 * sampleRate);
-    int partials = 1;
-    while (partials < maxFittedPartials + 1 && fundamental * StretchedPartial(partials + 1, inharmonicity) < top)
-        ++partials;
-    DispersionDesign result = firstOrder;
-    if (partials <= 12)
-        return result;
-    std::array<double, maxFittedPartials> cents {};
-    DispersionFit fit {};
-    fit[0] = firstOrder.coefficient;
-    if (!StringDispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity,
-                                partials, minimumDispersionDelay, cents))
-        return result;
-    result.worstCents = worstOf(cents, partials);
-
-    for (int pairs = 2; pairs <= dispersionPairs; ++pairs)
-    {
-        for (int k = pairs == 2 ? 0 : pairs - 1; k < pairs; ++k)
-        {
-            fit[static_cast<std::size_t>(1 + 2 * k)] = math::Exp(-2.0 * pi * 800.0 / sampleRate);
-            fit[static_cast<std::size_t>(2 + 2 * k)] = 2.0 * pi * (pairs == 2 ? 1250.0 * (k + 1) : 3000.0) / sampleRate;
-        }
-        // Reject steps that flatten the upper partials. On gut D4 an
-        // unconstrained positive coefficient stalled 6.8 cents out.
-        if (!filters::FitStringDispersion(fit, firstOrder.stages, pairs, omega1, inharmonicity,
-                                         partials, minimumDispersionDelay,
-                                         filters::DispersionBoundary::RejectPositive, cents))
-            break;
-        const double worst = worstOf(cents, partials);
-        if (worst < result.worstCents)
-        {
-            result.coefficient = fit[0];
-            result.pairs = pairs;
-            for (int k = 0; k < pairs; ++k)
-            {
-                const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-                const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-                result.pair[static_cast<std::size_t>(k)] = { -2.0 * r * math::Cos(theta), r * r };
-            }
-            result.worstCents = worst;
-        }
-        if (result.worstCents <= 2.0)
-            break;
-    }
-    return result;
-}
-
 DispersionDesign designDispersion(double fundamental, double inharmonicity, double sampleRate,
                                   bool refine = true) noexcept
 {
-    const double omega1 = 2.0 * pi * fundamental / sampleRate;
-    const int partials = std::clamp(math::FloorToInt(std::min(5000.0, 0.2 * sampleRate) / fundamental), 2, 12);
-    // Prefer the fewest stages within a cent. Search the maximum order
-    // separately only when a refined design still needs a retry.
-    const auto search = [&] (int firstStage) {
-        const auto best = filters::SearchFirstOrderDispersion(
-            omega1, inharmonicity, partials, minimumDispersionDelay, firstStage, maxDispersionStages, 1.0);
-        return DispersionDesign { best.stages, best.coefficient, best.worstCents };
+    // Reserve eight samples for the Thiran section and loss filters.
+    // Reject positive proposals. An unconstrained fit on gut D4 stalled 6.8 cents out.
+    const filters::StringDispersionOptions options {
+        maxDispersionStages, 8.0, std::min(5000.0, 0.2 * sampleRate),
+        800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        filters::DispersionBoundary::RejectPositive, 1.5
     };
-    const DispersionDesign chosen = search(1);
-    if (!refine)
-        return chosen;
-    DispersionDesign refined = refineDispersion(chosen, fundamental, inharmonicity, sampleRate);
-    if (refined.worstCents > 1.5 && chosen.stages < maxDispersionStages)
-    {
-        const DispersionDesign most = search(maxDispersionStages);
-        if (math::IsFinite(most.worstCents))
-        {
-            const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
-            if (retried.worstCents < refined.worstCents)
-                refined = retried;
-        }
-    }
-    return refined;
+    return filters::DesignStringDispersion(
+        fundamental, inharmonicity, sampleRate, options, refine);
 }
 
 Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
@@ -284,17 +193,13 @@ static_assert(bendRatiosOnGrid(), "bendRatios steps by a quarter semitone from -
 
 // The line's whole samples for a delay of `samples`. Ordinary lines leave
 // the Thiran section in [1.3, 2.3), near its pure two-sample delay. Very
-// short lines instead use the continuous phase branches described below.
+// short lines keep the second-order fraction in (1, 2] so adjacent taps
+// meet at pure delays. Up to two samples the section is first-order.
+constexpr double firstOrderDelayCutoff = 2.0;
+
 int wholeFor(double samples) noexcept
 {
-    // In very short lines use D in (1, 2], where adjoining integer taps
-    // meet at exact pure delays (D=2 and the D->1 limit). The ordinary
-    // [1.3,2.3) anchor has a small phase jump at each tap change; an exact
-    // phase solve cannot cross that gap. Keep D=2 at integer delays so the
-    // second-order section never sits on D=1's pole-zero cancellation.
-    if (samples < 8.0)
-        return std::max(1, math::CeilToInt(samples - 2.0));
-    return filters::Thiran2DelayAnchor(samples, 1.3);
+    return protocodus::dsp::filters::WaveguideLineTap(samples, firstOrderDelayCutoff);
 }
 
 // What sets one polarisation's pitch: its frequency, its filters and the
@@ -403,25 +308,12 @@ struct Loop
     float* pending { nullptr };
     std::array<double, bendPoints> lagCycles {};
 
-    // Zeroes `length` slots of a ring from `start`, wrapping once.
-    template <typename T>
-    static void clearRing(T* ring, int start, int length) noexcept
-    {
-        length = std::min(length, delayCapacity);
-        start &= delayCapacity - 1;
-        const int first = std::min(length, delayCapacity - start);
-        std::fill_n(ring + start, first, T {});
-        std::fill_n(ring, length - first, T {});
-    }
-
     // Stops the wave and everything still on its way, keeping the pitch and
     // the hand's damping. A pluck's pending slots past pendingAhead are
     // already zero: each is cleared as it arrives.
-    void silence() noexcept
+    void silence(bool rewind = false) noexcept
     {
-        clearRing(line, write - reach, reach);
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
+        History::Clear(line, pending, write, pendingAhead, reach, rewind);
         unloading = 0.0;
         unloadingLeft = 0;
         tx1 = tx2 = ty1 = ty2 = last = 0.0;
@@ -436,14 +328,8 @@ struct Loop
     // a harp about 1 ms (9 MB of stores), within one host block.
     void reset() noexcept
     {
-        silence();
-        // Back to where prepare() leaves the line, so a reset plays as a
-        // fresh instance does, sample for sample: nothing older than reach
-        // behind the new write is ever read, and silence() leaves pending
-        // all zero. setInstrument(), whose reach may be longer than the last
-        // one's, clears the whole rings.
-        write = 0;
-        clearRing(line, write - reach, reach);
+        // Clear pending arrivals at the old cursor and history only at zero.
+        silence(true);
         hand = {};
         damping = dampingTarget = 1.0;
         dampingRate = dampingFrequency = 0.0;
@@ -473,7 +359,7 @@ struct Loop
         samples = std::clamp(samples, 1.01, static_cast<double>(delayCapacity - 8));
         // At D=1 both orders are exactly one sample, so this boundary also
         // avoids a phase discontinuity when a live bend changes the order.
-        const bool shortLine = samples <= 2.0;
+        const bool shortLine = samples <= firstOrderDelayCutoff;
         const double current = samples - whole;
         if (samples >= 8.0 && !firstOrderThiran && current >= 1.1 && current < 2.3)
         {
@@ -519,14 +405,7 @@ struct Loop
                 dampingStep = 0.0;
             }
         }
-        float arriving = 0.0f;
-        if (pendingAhead > 0)
-        {
-            --pendingAhead;
-            float& slot = pending[static_cast<std::size_t>(write)];
-            arriving = slot;
-            slot = 0.0f;
-        }
+        const float arriving = History::Consume(pending, write, pendingAhead);
         y = y * gain * damping + arriving;
         last = y;
         return y;
@@ -1491,7 +1370,7 @@ struct AculyreEngine::State
 
         // Only the energy window's reach behind squaresIndex is ever read
         // (Loop::reach): older squares are overwritten before that.
-        void clearSquares() noexcept { Loop::clearRing(squares, squaresIndex - normal.reach, normal.reach); }
+        void clearSquares() noexcept { History::ClearSpan(squares, squaresIndex - normal.reach, normal.reach); }
 
         // How the bar's coordinates move the string's end normal to the top:
         // the heave, the rock at its lever, no sway, and each bend where it
@@ -2293,6 +2172,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const auto vi = static_cast<std::size_t>(index);
         State::StringVoice& voice = s.strings[vi];
         voice = {};
+        // A new design may reach farther back. Initialize every active
+        // ring once before applyPitch reads history, even on reactivation.
         s.loopLines[2 * vi].fill(0.0f);
         s.loopPending[2 * vi].fill(0.0f);
         s.loopLines[2 * vi + 1].fill(0.0f);
@@ -2793,47 +2674,22 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 const Complex zy = portLoad(frequency, plane);
                 return math::Arg((1.0 - zy) / (1.0 + zy));
             };
-            // The reflection depends on the frequency alone, so each
-            // frequency's is found once (the search below reuses it).
-            // `filter` is the loop's own phase lag at omega, which does not
-            // depend on the line, so the search for the line takes it once.
-            const auto lagAt = [&] (double omega, double lineDelay, double filter, double lead)
-            {
-                const int whole = std::max(1, wholeFor(lineDelay));
-                const double fraction = lineDelay - whole;
-                if (lineDelay <= 2.0)
-                    return omega * whole + FirstOrderAllpassLag(filters::Thiran1Coefficient(fraction), omega)
-                           + filter - lead;
-                double t1 = 0.0, t2 = 0.0;
-                filters::Thiran2Coefficients(fraction, t1, t2);
-                // On 0 < omega < pi, a stable 2nd-order Thiran lag lies in (0, 2*pi).
-                return omega * whole + filters::Thiran2PhaseLag(t1, t2, omega) + filter - lead;
+            const auto phase = [](int order, double a1, double a2, double omega) {
+                return order == 1 ? FirstOrderAllpassLag(a1, omega)
+                                  : filters::Thiran2PhaseLag(a1, a2, omega);
             };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(omega0 * fs / (2.0 * pi));
             const double filter0 = loop.filterLag(omega0);
-            const auto solveLine = [&] (double omega, double cycles)
-            {
-                const double lead = omega == omega0 ? lead0 : reflectionLead(omega * fs / (2.0 * pi));
-                const double filter = omega == omega0 ? filter0 : loop.filterLag(omega);
-                double lower = 1.01, upper = delayCapacity - 16.0;
-                for (int iteration = 0; iteration < 60; ++iteration)
-                {
-                    const double middle = 0.5 * (lower + upper);
-                    if (lagAt(omega, middle, filter, lead) < 2.0 * pi * cycles)
-                        lower = middle;
-                    else
-                        upper = middle;
-                }
-                return 0.5 * (lower + upper);
-            };
-            loop.restLineDelay = solveLine(omega0, 1.0);
+            const LineTuning rest { omega0, filter0, lead0, firstOrderDelayCutoff };
+            loop.restLineDelay = rest.Solve(1.01, delayCapacity - 16.0, phase);
             for (std::size_t k = 0; k < bendRatios.size(); ++k)
             {
                 const double omega = omega0 * bendRatios[k];
                 const double filter = k == bendPoints / 2 ? filter0 : loop.filterLag(omega);
                 const double lead = k == bendPoints / 2 ? lead0 : reflectionLead(omega * fs / (2.0 * pi));
-                loop.lagCycles[k] = (lagAt(omega, loop.restLineDelay, filter, lead)
+                const LineTuning tuning { omega, filter, lead, firstOrderDelayCutoff };
+                loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, phase)
                                      - omega * loop.restLineDelay) / (2.0 * pi);
                 // The normal near-two-sample fraction is an excellent phase
                 // approximation while retuning. Below eight line samples
@@ -2841,7 +2697,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 // shortest loops change order), so solve the actual phase.
                 const double period = loop.loopDelay / bendRatios[k];
                 if ((1.0 - loop.lagCycles[k]) * period < 8.0)
-                    loop.lagCycles[k] = 1.0 - solveLine(omega, 1.0) / period;
+                    loop.lagCycles[k] = 1.0 - tuning.Solve(1.01, delayCapacity - 16.0, phase) / period;
             }
         };
         for (int raised = 0; raised < 2; ++raised)
@@ -2960,14 +2816,6 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     controls.normalShare = instrument.normalShare;
     controls.room = instrument.room;
     setControls(controls);
-    // reset() clears only what a read can reach, and this instrument's reach
-    // may be longer than the last one's.
-    for (auto& ring : s.loopLines)
-        ring.fill(0.0f);
-    for (auto& ring : s.loopPending)
-        ring.fill(0.0f);
-    for (auto& ring : s.stringSquares)
-        ring.fill(0.0f);
     reset();
 }
 
@@ -3338,7 +3186,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         loop.pendingAhead = pendingAhead;
         loop.damping = damping;
         loop.dampingStep = dampingStep;
-        Loop::clearRing(loop.line, write, count);
+        History::ClearSpan(loop.line, write, count);
         detail::fingerContact(wave, kept, s.contactKernel, count, position, hold);
         double after = 0.0;
         for (int j = 0; j < count; ++j)
@@ -3580,20 +3428,11 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         for (int k = 0; k < count; ++k)
             mean += wave[static_cast<std::size_t>(k)];
         mean /= count;
-        for (int k = 0; k < count; ++k)
-        {
-            const double value = wave[static_cast<std::size_t>(k)] - mean;
-            const auto slot = static_cast<std::size_t>((loop.write + k) & (delayCapacity - 1));
-            loop.pending[slot] += static_cast<float>(value);
-            loop.pendingAhead = std::max(loop.pendingAhead, k + 1);
-            if (k < voice.roundTrip)
-            {
-                float& square = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip + k)
-                                                                       & (delayCapacity - 1))];
-                const double valSq = detail::magnitude(value) > 1.0e-120 ? value : 0.0;
-                square += State::StringVoice::squareOf(valSq * valSq);
-            }
-        }
+        History::AddFirstTrip(wave.data(), count, mean, loop.pending, loop.write, loop.pendingAhead,
+                              voice.squares, voice.squaresIndex, voice.roundTrip, [](double value) {
+            const double sample = detail::magnitude(value) > 1.0e-120 ? value : 0.0;
+            return State::StringVoice::squareOf(sample * sample);
+        });
         // The periodic wave starts below the held force wherever the slip is
         // slow against the period: at C8 and velocity 32, at 0.08 of it. The
         // body held that force's whole deflection before the pluck and feels

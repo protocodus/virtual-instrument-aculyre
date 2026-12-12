@@ -1644,6 +1644,44 @@ int main()
             check(phrase(*fresh, 0.0) == phrase(*played, 0.0), "a reset plays as a fresh instance, sample for sample");
         }
 
+    // Reusing an engine for a shorter instrument leaves some string storage
+    // inactive. A later long instrument must start clean, even if a pending
+    // pluck and an old travelling wave occupied the last string's rings.
+    {
+        constexpr auto& harp = aculyre::lyreHarpSteel;
+        const int high = harp.strings[static_cast<std::size_t>(harp.stringCount - 1)].midiNote;
+        aculyre::AculyreEngine reused, fresh;
+        reused.prepare(48000.0);
+        fresh.prepare(48000.0, &reused);
+        reused.setInstrument(harp);
+        std::array<float, 64> left {}, right {}, expectedLeft {}, expectedRight {};
+        reused.noteOn(high, 1.0f);
+        for (int i = 0; i < 255; ++i)
+            reused.process(left.data(), right.data(), 64);
+        // Repluck eight samples before wrap, leaving pending arrivals
+        // at the start of the ring where the next harp will play.
+        reused.process(left.data(), right.data(), 56);
+        reused.noteOn(high, 0.8f);
+        reused.process(left.data(), right.data(), 17);
+        reused.setInstrument(aculyre::gutLyre);
+        reused.noteOn(aculyre::gutLyre.strings[0].midiNote, 1.0f);
+        reused.process(left.data(), right.data(), 64);
+        reused.setInstrument(harp);
+        fresh.setInstrument(harp);
+        bool identical = true, audible = false;
+        for (auto* engine : { &reused, &fresh })
+            engine->noteOn(high, 0.7f);
+        for (int i = 0; i < 300; ++i)
+        {
+            reused.process(left.data(), right.data(), 64);
+            fresh.process(expectedLeft.data(), expectedRight.data(), 64);
+            identical = identical && left == expectedLeft && right == expectedRight;
+            for (float sample : expectedLeft)
+                audible = audible || std::abs(sample) > 1.0e-6f;
+        }
+        check(audible && identical, "reactivating the last harp string matches fresh storage across wrap");
+    }
+
     std::printf(failures == 0 ? "all passed\n" : "%d failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

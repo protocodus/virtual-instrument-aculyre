@@ -1151,8 +1151,7 @@ int main()
         const auto gainDb = [&] (int factor, double hz)
         {
             aculyre::Performer::Decimator decimator;
-            decimator.PrepareSymmetric(factor, aculyre::Performer::decimatorDelay, aculyre::Performer::decimatorBeta,
-                                       aculyre::Performer::decimatorCutoff);
+            aculyre::Performer::DecimatorProfile::Prepare(decimator, factor);
             const double step = protocodus::dsp::math::kTwoPi * hz / (host * factor);
             double power = 0.0;
             constexpr int settle = 64, measured = 1024;

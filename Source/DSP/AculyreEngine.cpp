@@ -1,5 +1,6 @@
 #include "AculyreEngine.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -107,74 +108,17 @@ struct DispersionDesign
     std::array<std::array<double, 2>, dispersionPairs> pair {};
 };
 
-// A first-order section's phase lag and group delay, (a + z^-1)/(1 + a z^-1).
-double firstOrderLag(double a, double omega) noexcept
-{
-    double s = 0.0, c = 1.0;
-    math::SinCos(omega, s, c);
-    return omega - 2.0 * math::Atan2(a * s, 1.0 + a * c);
-}
+using filters::FirstOrderAllpassLag;
+using filters::FirstOrderAllpassGroupDelay;
+using filters::StringDispersionErrors;
 
-double firstOrderGroupDelay(double a, double omega) noexcept
-{
-    return (1.0 - a * a) / (1.0 + 2.0 * a * math::Cos(omega) + a * a);
-}
+// Reserve space in the line for the Thiran section and the loss filters.
+constexpr double minimumDispersionDelay = 8.0;
 
 // The fit's parameters: the first-order coefficient, then each second-order
 // section's pole radius and angle.
 using DispersionFit = std::array<double, 1 + 2 * dispersionPairs>;
 constexpr int maxFittedPartials = 64;
-
-// Each partial's error in cents against the stiff-string law, partials 2 to
-// `partials`, with the line a pure delay tuned to f0; false where the line
-// would be under the 8 samples the Thiran section and the loss filters need.
-bool dispersionErrors(const DispersionFit& fit, int stages, int pairs, double omega1, double inharmonicity,
-                      int partials, std::array<double, maxFittedPartials>& cents) noexcept
-{
-    // The sections' poles do not depend on the frequency.
-    std::array<Complex, dispersionPairs> poles {};
-    for (int k = 0; k < pairs; ++k)
-        poles[static_cast<std::size_t>(k)] = math::Polar(fit[static_cast<std::size_t>(1 + 2 * k)],
-                                                         fit[static_cast<std::size_t>(2 + 2 * k)]);
-    const auto lag = [&] (double omega)
-    {
-        double total = stages * firstOrderLag(fit[0], omega);
-        if (pairs > 0)
-        {
-            const Complex z1 = math::ExpI(-omega);
-            for (int k = 0; k < pairs; ++k)
-            {
-                const Complex pole = poles[static_cast<std::size_t>(k)];
-                total += 2.0 * omega + 2.0 * (math::Arg(1.0 - pole * z1) + math::Arg(1.0 - math::Conj(pole) * z1));
-            }
-        }
-        return total;
-    };
-    const auto groupDelay = [&] (double omega)
-    {
-        double total = stages * firstOrderGroupDelay(fit[0], omega);
-        for (int k = 0; k < pairs; ++k)
-        {
-            const double r = fit[static_cast<std::size_t>(1 + 2 * k)];
-            const double theta = fit[static_cast<std::size_t>(2 + 2 * k)];
-            total += (1.0 - r * r) / (1.0 - 2.0 * r * math::Cos(omega - theta) + r * r)
-                   + (1.0 - r * r) / (1.0 - 2.0 * r * math::Cos(omega + theta) + r * r);
-        }
-        return total;
-    };
-    const double delay = (2.0 * pi - lag(omega1)) / omega1;
-    if (!(delay >= 8.0))
-        return false;
-    for (int n = 2; n <= partials; ++n)
-    {
-        const double target = omega1 * StretchedPartial(n, inharmonicity);
-        double omega = target;
-        for (int iteration = 0; iteration < 4; ++iteration)
-            omega -= (omega * delay + lag(omega) - 2.0 * pi * n) / (delay + groupDelay(omega));
-        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * math::Log2(omega / target);
-    }
-    return true;
-}
 
 double worstOf(const std::array<double, maxFittedPartials>& cents, int partials) noexcept
 {
@@ -207,7 +151,8 @@ bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, doubl
     };
     const auto cost = [&] (const DispersionFit& p, std::array<double, maxFittedPartials>& e)
     {
-        if (!valid(p) || !dispersionErrors(p, stages, pairs, omega1, inharmonicity, partials, e))
+        if (!valid(p) || !StringDispersionErrors(p, stages, pairs, omega1, inharmonicity,
+                                                partials, minimumDispersionDelay, e))
             return std::numeric_limits<double>::infinity();
         double sum = 0.0;
         for (int n = 2; n <= partials; ++n)
@@ -340,7 +285,8 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
     std::array<double, maxFittedPartials> cents {};
     DispersionFit fit {};
     fit[0] = firstOrder.coefficient;
-    if (!dispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity, partials, cents))
+    if (!StringDispersionErrors(fit, firstOrder.stages, 0, omega1, inharmonicity,
+                                partials, minimumDispersionDelay, cents))
         return result;
     result.worstCents = worstOf(cents, partials);
 
@@ -384,9 +330,8 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
     const auto worstAt = [&] (int stages, int step, double bound)
     {
         const double a = -0.0025 * step;
-        const double delay = (2.0 * pi - stages * firstOrderLag(a, omega1)) / omega1;
-        // The line, its Thiran section and the loss filters need some.
-        if (delay < 8.0)
+        const double delay = (2.0 * pi - stages * FirstOrderAllpassLag(a, omega1)) / omega1;
+        if (delay < minimumDispersionDelay)
             return infinity;
         double worst = 0.0;
         for (int n = 2; n <= partials; ++n)
@@ -394,8 +339,8 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
             const double target = omega1 * StretchedPartial(n, inharmonicity);
             double omega = target;
             for (int iteration = 0; iteration < 4; ++iteration)
-                omega -= (omega * delay + stages * firstOrderLag(a, omega) - 2.0 * pi * n)
-                       / (delay + stages * firstOrderGroupDelay(a, omega));
+                omega -= (omega * delay + stages * FirstOrderAllpassLag(a, omega) - 2.0 * pi * n)
+                       / (delay + stages * FirstOrderAllpassGroupDelay(a, omega));
             worst = std::max(worst, math::Abs(1200.0 * math::Log2(omega / target)));
             if (worst >= bound)
                 break;
@@ -575,7 +520,7 @@ struct LoopDesign
     {
         double lag = 0.0;
         for (int stage = 0; stage < dispersionStages; ++stage)
-            lag += firstOrderLag(dispersion, omega);
+            lag += FirstOrderAllpassLag(dispersion, omega);
         for (int k = 0; k < dispersionPairs; ++k)
             lag += filters::SecondOrderAllpassPhase(pair[static_cast<std::size_t>(k)][0],
                                                     pair[static_cast<std::size_t>(k)][1], omega);
@@ -3086,7 +3031,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 const int whole = std::max(1, wholeFor(lineDelay));
                 const double fraction = lineDelay - whole;
                 if (lineDelay <= 2.0)
-                    return omega * whole + firstOrderLag(filters::Thiran1Coefficient(fraction), omega)
+                    return omega * whole + FirstOrderAllpassLag(filters::Thiran1Coefficient(fraction), omega)
                            + filter - lead;
                 double t1 = 0.0, t2 = 0.0;
                 filters::Thiran2Coefficients(fraction, t1, t2);

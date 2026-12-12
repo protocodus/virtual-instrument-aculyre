@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "FingerContact.h"
@@ -109,7 +110,6 @@ struct DispersionDesign
 };
 
 using filters::FirstOrderAllpassLag;
-using filters::FirstOrderAllpassGroupDelay;
 using filters::StringDispersionErrors;
 
 // Reserve space in the line for the Thiran section and the loss filters.
@@ -128,142 +128,9 @@ double worstOf(const std::array<double, maxFittedPartials>& cents, int partials)
     return worst;
 }
 
-// Levenberg-Marquardt on the partials' cents over the first-order
-// coefficient and `pairs` second-order sections, the Jacobian by forward
-// differences, from `fit`, which it leaves where the fit settles and `cents`
-// at that fit's errors; false where `fit` is out of bounds to begin with.
-// The first-order coefficient stays negative, as designDispersion's search
-// keeps it: a positive one delays the upper partials more, flattening them
-// where a stiff string's run sharp. Left free, the gut D4's fit ran it to
-// +0.98 at 88.2 and 96 kHz and stalled 6.8 cents out, so the string kept its
-// first-order design: 2.4 cents out below 5 kHz and its 24th partial 12
-// cents flat, against 0.6 at 48 kHz.
-bool fitSections(DispersionFit& fit, int pairs, int stages, double omega1, double inharmonicity,
-                 int partials, std::array<double, maxFittedPartials>& cents) noexcept
-{
-    const auto valid = [pairs] (const DispersionFit& p)
-    {
-        bool ok = p[0] <= 0.0 && p[0] > -0.98;
-        for (int k = 0; k < pairs; ++k)
-            ok = ok && p[static_cast<std::size_t>(1 + 2 * k)] >= 0.0 && p[static_cast<std::size_t>(1 + 2 * k)] < 0.99
-                 && p[static_cast<std::size_t>(2 + 2 * k)] > 0.0 && p[static_cast<std::size_t>(2 + 2 * k)] < pi;
-        return ok;
-    };
-    const auto cost = [&] (const DispersionFit& p, std::array<double, maxFittedPartials>& e)
-    {
-        if (!valid(p) || !StringDispersionErrors(p, stages, pairs, omega1, inharmonicity,
-                                                partials, minimumDispersionDelay, e))
-            return std::numeric_limits<double>::infinity();
-        double sum = 0.0;
-        for (int n = 2; n <= partials; ++n)
-            sum += e[static_cast<std::size_t>(n - 2)] * e[static_cast<std::size_t>(n - 2)];
-        return sum;
-    };
-    const int parameters = 1 + 2 * pairs;
-    constexpr int maxParameters = 1 + 2 * dispersionPairs;
-    const int residuals = partials - 1;
-    double current = cost(fit, cents);
-    if (!(current < std::numeric_limits<double>::infinity()))
-        return false;
-    double damping = 1.0e-3;
-    std::array<std::array<double, maxFittedPartials>, maxParameters> jacobian {};
-    std::array<double, maxFittedPartials> trial {};
-    for (int iteration = 0; iteration < 100 && damping < 1.0e10; ++iteration)
-    {
-        for (int j = 0; j < parameters; ++j)
-        {
-            // Forward, or backward at a bound; a parameter boxed in both
-            // ways stays where it is.
-            constexpr double step = 1.0e-7;
-            auto& column = jacobian[static_cast<std::size_t>(j)];
-            DispersionFit nudged = fit;
-            nudged[static_cast<std::size_t>(j)] += step;
-            double sign = 1.0;
-            if (!(cost(nudged, trial) < std::numeric_limits<double>::infinity()))
-            {
-                nudged[static_cast<std::size_t>(j)] -= 2.0 * step;
-                sign = -1.0;
-                if (!(cost(nudged, trial) < std::numeric_limits<double>::infinity()))
-                {
-                    column.fill(0.0);
-                    continue;
-                }
-            }
-            for (int i = 0; i < residuals; ++i)
-                column[static_cast<std::size_t>(i)]
-                    = sign * (trial[static_cast<std::size_t>(i)] - cents[static_cast<std::size_t>(i)]) / step;
-        }
-        // (J^T J + damping diag(J^T J)) delta = -J^T e, by Gaussian
-        // elimination with partial pivoting.
-        std::array<std::array<double, maxParameters + 1>, maxParameters> system {};
-        for (int row = 0; row < parameters; ++row)
-        {
-            const auto& u = jacobian[static_cast<std::size_t>(row)];
-            for (int column = 0; column < parameters; ++column)
-            {
-                const auto& w = jacobian[static_cast<std::size_t>(column)];
-                double sum = 0.0;
-                for (int i = 0; i < residuals; ++i)
-                    sum += u[static_cast<std::size_t>(i)] * w[static_cast<std::size_t>(i)];
-                system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)] = sum;
-            }
-            double gradient = 0.0;
-            for (int i = 0; i < residuals; ++i)
-                gradient += u[static_cast<std::size_t>(i)] * cents[static_cast<std::size_t>(i)];
-            system[static_cast<std::size_t>(row)][parameters] = -gradient;
-            system[static_cast<std::size_t>(row)][static_cast<std::size_t>(row)] *= 1.0 + damping;
-        }
-        bool solved = true;
-        for (int column = 0; column < parameters && solved; ++column)
-        {
-            int pivot = column;
-            for (int row = column + 1; row < parameters; ++row)
-                if (math::Abs(system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)])
-                    > math::Abs(system[static_cast<std::size_t>(pivot)][static_cast<std::size_t>(column)]))
-                    pivot = row;
-            std::swap(system[static_cast<std::size_t>(column)], system[static_cast<std::size_t>(pivot)]);
-            const double diagonal = system[static_cast<std::size_t>(column)][static_cast<std::size_t>(column)];
-            solved = math::Abs(diagonal) > 1.0e-300;
-            for (int row = column + 1; row < parameters && solved; ++row)
-            {
-                const double factor = system[static_cast<std::size_t>(row)][static_cast<std::size_t>(column)] / diagonal;
-                for (int k = column; k <= parameters; ++k)
-                    system[static_cast<std::size_t>(row)][static_cast<std::size_t>(k)]
-                        -= factor * system[static_cast<std::size_t>(column)][static_cast<std::size_t>(k)];
-            }
-        }
-        DispersionFit delta {};
-        for (int row = parameters - 1; row >= 0 && solved; --row)
-        {
-            double sum = system[static_cast<std::size_t>(row)][parameters];
-            for (int k = row + 1; k < parameters; ++k)
-                sum -= system[static_cast<std::size_t>(row)][static_cast<std::size_t>(k)] * delta[static_cast<std::size_t>(k)];
-            delta[static_cast<std::size_t>(row)] = sum / system[static_cast<std::size_t>(row)][static_cast<std::size_t>(row)];
-        }
-        DispersionFit next = fit;
-        for (int k = 0; k < parameters; ++k)
-            next[static_cast<std::size_t>(k)] += delta[static_cast<std::size_t>(k)];
-        const double candidate = solved ? cost(next, trial) : std::numeric_limits<double>::infinity();
-        if (candidate < current)
-        {
-            // Settled once a step gains under a millionth.
-            const bool settled = current - candidate < 1.0e-6 * current;
-            fit = next;
-            cents = trial;
-            current = candidate;
-            damping = std::max(1.0e-9, damping / 3.0);
-            if (settled)
-                break;
-        }
-        else
-            damping *= 4.0;
-    }
-    return true;
-}
-
 // Two sections start near 1.25 and 2.5 kHz, 800 Hz wide (where a steel G3's
 // fit settles), and hold the steel lyre harp's strings within 2 cents. Where
-// a partial below 5 kHz still lands more than 5 cents from the law, a section
+// a partial below 5 kHz still lands more than 2 cents from the law, a section
 // is added at 3 kHz, 800 Hz wide, and the fit resumes from where the last one
 // settled, up to four sections. At 48 kHz the gut lyre's D3 lands 25 cents
 // off with two, 11 with three and 4.2 with four, its E3 8.9 with two and 2.7
@@ -297,7 +164,11 @@ DispersionDesign refineDispersion(const DispersionDesign& firstOrder, double fun
             fit[static_cast<std::size_t>(1 + 2 * k)] = math::Exp(-2.0 * pi * 800.0 / sampleRate);
             fit[static_cast<std::size_t>(2 + 2 * k)] = 2.0 * pi * (pairs == 2 ? 1250.0 * (k + 1) : 3000.0) / sampleRate;
         }
-        if (!fitSections(fit, pairs, firstOrder.stages, omega1, inharmonicity, partials, cents))
+        // Reject steps that flatten the upper partials. On gut D4 an
+        // unconstrained positive coefficient stalled 6.8 cents out.
+        if (!filters::FitStringDispersion(fit, firstOrder.stages, pairs, omega1, inharmonicity,
+                                         partials, minimumDispersionDelay,
+                                         filters::DispersionBoundary::RejectPositive, cents))
             break;
         const double worst = worstOf(cents, partials);
         if (worst < result.worstCents)
@@ -323,86 +194,21 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
 {
     const double omega1 = 2.0 * pi * fundamental / sampleRate;
     const int partials = std::clamp(math::FloorToInt(std::min(5000.0, 0.2 * sampleRate) / fundamental), 2, 12);
-    const double infinity = std::numeric_limits<double>::infinity();
-    // The worst partial's error in cents with coefficient a = -0.0025 step;
-    // once it reaches `bound`, the best so far, the step cannot win and its
-    // exact error is not needed.
-    const auto worstAt = [&] (int stages, int step, double bound)
-    {
-        const double a = -0.0025 * step;
-        const double delay = (2.0 * pi - stages * FirstOrderAllpassLag(a, omega1)) / omega1;
-        if (delay < minimumDispersionDelay)
-            return infinity;
-        double worst = 0.0;
-        for (int n = 2; n <= partials; ++n)
-        {
-            const double target = omega1 * StretchedPartial(n, inharmonicity);
-            double omega = target;
-            for (int iteration = 0; iteration < 4; ++iteration)
-                omega -= (omega * delay + stages * FirstOrderAllpassLag(a, omega) - 2.0 * pi * n)
-                       / (delay + stages * FirstOrderAllpassGroupDelay(a, omega));
-            worst = std::max(worst, math::Abs(1200.0 * math::Log2(omega / target)));
-            if (worst >= bound)
-                break;
-        }
-        return worst;
+    // Prefer the fewest stages within a cent. Search the maximum order
+    // separately only when a refined design still needs a retry.
+    const auto search = [&] (int firstStage) {
+        const auto best = filters::SearchFirstOrderDispersion(
+            omega1, inharmonicity, partials, minimumDispersionDelay, firstStage, maxDispersionStages, 1.0);
+        return DispersionDesign { best.stages, best.coefficient, best.worstCents };
     };
-    // Coarse steps of 0.02, then every 0.0025 step around the best: a sixth
-    // of the evaluations of the full grid (the setup of three instruments,
-    // levers included, fits in about half a second).
-    constexpr int lastStep = 380, coarse = 8;
-    const auto bestFor = [&] (int stages)
-    {
-        DispersionDesign found {};
-        found.worstCents = infinity;
-        int centre = 0;
-        for (int step = 0; step <= lastStep; step += coarse)
-        {
-            const double worst = worstAt(stages, step, found.worstCents);
-            if (worst == infinity)
-                break;
-            if (worst < found.worstCents)
-            {
-                found = { stages, -0.0025 * step, worst };
-                centre = step;
-            }
-        }
-        for (int step = std::max(0, centre - coarse + 1); step < std::min(lastStep + 1, centre + coarse); ++step)
-        {
-            const double worst = worstAt(stages, step, found.worstCents);
-            if (worst < found.worstCents)
-                found = { stages, -0.0025 * step, worst };
-        }
-        return found;
-    };
-    // The fewest sections within a cent; otherwise the closest fit. The
-    // sections past the first within a cent are searched only if the retry
-    // below needs the most of them.
-    DispersionDesign chosen = bestFor(1);
-    for (int stages = chosen.worstCents <= 1.0 ? maxDispersionStages + 1 : 2; stages <= maxDispersionStages; ++stages)
-    {
-        const DispersionDesign design = bestFor(stages);
-        if (design.worstCents <= 1.0)
-        {
-            chosen = design;
-            break;
-        }
-        if (design.worstCents < chosen.worstCents)
-            chosen = design;
-    }
+    const DispersionDesign chosen = search(1);
     if (!refine)
         return chosen;
     DispersionDesign refined = refineDispersion(chosen, fundamental, inharmonicity, sampleRate);
-    // Four sections fit the gut D3 within 4.2 cents over eight stages but
-    // only 5.6 over seven, which the search above takes at 88.2, 176.4 and
-    // 192 kHz (its raised D#3 6.8 over six): where the sections still leave a
-    // partial more than 3 cents out, the fit is tried again over the most.
-    // (Retried only past 5 cents, the nylon lyre harp's E3 sat 2.6 cents out
-    // at 48 kHz but 3.8 at 88.2, and its wound D3 2.6 against 4.2 at 176.4.)
     if (refined.worstCents > 1.5 && chosen.stages < maxDispersionStages)
     {
-        const DispersionDesign most = bestFor(maxDispersionStages);
-        if (most.worstCents < infinity)
+        const DispersionDesign most = search(maxDispersionStages);
+        if (math::IsFinite(most.worstCents))
         {
             const DispersionDesign retried = refineDispersion(most, fundamental, inharmonicity, sampleRate);
             if (retried.worstCents < refined.worstCents)
@@ -1373,41 +1179,6 @@ inline BarVector applyColumns(const BarMatrix& columns, const BarVector& v) noex
     r2.Store(r.data() + 4);
     r3.Store(r.data() + 6);
     r4.Store(r.data() + 8);
-    return r;
-}
-
-// Gauss-Jordan with partial pivoting (setup only).
-template <typename T, std::size_t N>
-std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexcept
-{
-    std::array<std::array<T, N>, N> r {};
-    for (std::size_t i = 0; i < N; ++i)
-        r[i][i] = T(1.0);
-    for (std::size_t c = 0; c < N; ++c)
-    {
-        std::size_t pivot = c;
-        for (std::size_t i = c + 1; i < N; ++i)
-            if (math::Abs(a[i][c]) > math::Abs(a[pivot][c]))
-                pivot = i;
-        std::swap(a[c], a[pivot]);
-        std::swap(r[c], r[pivot]);
-        const T scale = T(1.0) / a[c][c];
-        for (std::size_t j = 0; j < N; ++j)
-        {
-            a[c][j] *= scale;
-            r[c][j] *= scale;
-        }
-        for (std::size_t i = 0; i < N; ++i)
-            if (i != c)
-            {
-                const T factor = a[i][c];
-                for (std::size_t j = 0; j < N; ++j)
-                {
-                    a[i][j] -= factor * a[c][j];
-                    r[i][j] -= factor * r[c][j];
-                }
-            }
-    }
     return r;
 }
 
@@ -2859,7 +2630,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t j = 0; j < barCoordinates; ++j)
             junction.m[i][j] += product.m[i][j];
-    s.solve.m = inverse(junction.m);
+    s.solve.m = math::Inverse(junction.m);
     s.immediateMobilityColumns = s.immediateMobility.transposed();
     s.stringImpedanceColumns = s.stringImpedance.transposed();
     s.solveColumns = s.solve.transposed();
@@ -2944,7 +2715,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                         sum += plateMobility[i][k] * others[k][j];
                     system[i][j] = sum;
                 }
-            const auto inverted = inverse(system);
+            const auto inverted = math::Inverse(system);
             std::array<Complex, barCoordinates> ype {};
             for (std::size_t i = 0; i < barCoordinates; ++i)
                 for (std::size_t k = 0; k < barCoordinates; ++k)
@@ -4451,7 +4222,7 @@ double AculyreEngine::bridgeMobilityMagnitude(double frequency, double lever) co
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t j = 0; j < barCoordinates; ++j)
             system[i][j] = (i == j ? 1.0 : 0.0) + plateMobility[i][j] * s.barImpedance(omega, j);
-    const auto inverted = inverse(system);
+    const auto inverted = math::Inverse(system);
     Complex mobility = 0.0;
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t k = 0; k < barCoordinates; ++k)

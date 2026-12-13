@@ -1,6 +1,7 @@
 #include "AculyreEngine.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
@@ -128,13 +129,6 @@ DispersionDesign designDispersion(double fundamental, double inharmonicity, doub
         fundamental, inharmonicity, sampleRate, options, refine);
 }
 
-Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
-{
-    const Complex z1 = math::ExpI(-omega);
-    const Complex z2 = z1 * z1;
-    return (s.gain + s.n1 * z1 + s.n2 * z2) / (1.0 + s.a1 * z1 + s.a2 * z2);
-}
-
 // The frequency ratios at which setup measures each loop's phase lag for the
 // pitch bend and the tension glide: every quarter semitone over the bend's
 // +-12 semitones. The bridge's reflection phase turns across a body mode
@@ -230,15 +224,9 @@ struct LoopDesign
     // so SecondOrderAllpassPhase's [0, 2*pi) wrap never fires.
     double filterLag(double omega) const noexcept
     {
-        double lag = 0.0;
-        for (int stage = 0; stage < dispersionStages; ++stage)
-            lag += FirstOrderAllpassLag(dispersion, omega);
-        for (int k = 0; k < dispersionPairs; ++k)
-            lag += filters::SecondOrderAllpassPhase(pair[static_cast<std::size_t>(k)][0],
-                                                    pair[static_cast<std::size_t>(k)][1], omega);
-        lag -= math::Arg(lossSectionResponse(constantDesign, omega));
-        lag -= math::Arg(lossSectionResponse(bendingDesign, omega));
-        return lag;
+        using namespace protocodus::dsp::filters;
+        return StringFilterResponse(omega).Lag<StringAllpassPhase::Transfer>(
+            dispersionStages, dispersion, dispersionPairs, pair, constantDesign, bendingDesign);
     }
 };
 
@@ -2239,9 +2227,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 // out, so its round trip decays exactly as designed; the
                 // sections then shape only the partials above it.
                 const double omega = 2.0 * pi * f0 / fs;
-                const double sectionsAtFundamental
-                    = math::Abs(lossSectionResponse(loop.constantDesign, omega))
-                    * math::Abs(lossSectionResponse(loop.bendingDesign, omega));
+                const double sectionsAtFundamental = filters::StringFilterResponse(omega)
+                    .Gain(loop.constantDesign, loop.bendingDesign);
                 loop.gain = math::Exp(-intrinsicDecay / f0) / sectionsAtFundamental;
                 // Dispersion (designDispersion), the line then solved so the
                 // fundamental is exact once the junction exists and the

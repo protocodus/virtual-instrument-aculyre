@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "FingerContact.h"
 #include "DspMath.h"
@@ -1004,62 +1005,7 @@ using detail::ModeBank;
 static_assert(ModeBank::barCoordinates == static_cast<int>(barCoordinates) && ModeBank::maxModes == maxModes,
               "the bank is sized for the bar and the modes");
 
-struct BarMatrix
-{
-    std::array<std::array<double, barCoordinates>, barCoordinates> m {};
-
-    static BarMatrix identity() noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            r.m[i][i] = 1.0;
-        return r;
-    }
-    BarMatrix operator*(const BarMatrix& o) const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                for (std::size_t k = 0; k < barCoordinates; ++k)
-                    r.m[i][j] += m[i][k] * o.m[k][j];
-        return r;
-    }
-    BarMatrix transposed() const noexcept
-    {
-        BarMatrix r;
-        for (std::size_t i = 0; i < barCoordinates; ++i)
-            for (std::size_t j = 0; j < barCoordinates; ++j)
-                r.m[j][i] = m[i][j];
-        return r;
-    }
-};
-
-// A matrix stored by its columns, applied to v: each column is one vector
-// step over the rows, two rows a Double2, and every row adds its terms in
-// column order, as row by row.
-inline BarVector applyColumns(const BarMatrix& columns, const BarVector& v) noexcept
-{
-    static_assert(barCoordinates == 10, "the rows pair up");
-    Double2 r0 = Double2::Splat(0.0), r1 = Double2::Splat(0.0), r2 = Double2::Splat(0.0),
-            r3 = Double2::Splat(0.0), r4 = Double2::Splat(0.0);
-    for (std::size_t j = 0; j < barCoordinates; ++j)
-    {
-        const double* const column = columns.m[j].data();
-        const Double2 x = Double2::Splat(v[j]);
-        r0 = math::MulAdd(r0, Double2::Load(column), x);
-        r1 = math::MulAdd(r1, Double2::Load(column + 2), x);
-        r2 = math::MulAdd(r2, Double2::Load(column + 4), x);
-        r3 = math::MulAdd(r3, Double2::Load(column + 6), x);
-        r4 = math::MulAdd(r4, Double2::Load(column + 8), x);
-    }
-    alignas(16) BarVector r;
-    r0.Store(r.data());
-    r1.Store(r.data() + 2);
-    r2.Store(r.data() + 4);
-    r3.Store(r.data() + 6);
-    r4.Store(r.data() + 8);
-    return r;
-}
+using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
 
 struct Random
 {
@@ -2401,7 +2347,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t j = 0; j < barCoordinates; ++j)
             y0m.m[i][j] += residual.m[i][j];
-    s.residualColumns = residual.transposed();
+    s.residualColumns = residual.Transposed();
     s.immediateMobility = y0m;
     ModeBank& bank = s.bank;
     bank = {};
@@ -2506,15 +2452,10 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     BarMatrix load = zg;
     for (std::size_t i = 0; i < barCoordinates; ++i)
         load.m[i][i] += s.massImpedance[i];
-    BarMatrix junction = BarMatrix::identity();
-    const BarMatrix product = y0m * load;
-    for (std::size_t i = 0; i < barCoordinates; ++i)
-        for (std::size_t j = 0; j < barCoordinates; ++j)
-            junction.m[i][j] += product.m[i][j];
-    s.solve.m = math::Inverse(junction.m);
-    s.immediateMobilityColumns = s.immediateMobility.transposed();
-    s.stringImpedanceColumns = s.stringImpedance.transposed();
-    s.solveColumns = s.solve.transposed();
+    s.solve = y0m.LoadedInverse(load);
+    s.immediateMobilityColumns = s.immediateMobility.Transposed();
+    s.stringImpedanceColumns = s.stringImpedance.Transposed();
+    s.solveColumns = s.solve.Transposed();
 
     // ---- Tuning: each port's reflection phase from the continuous model --
     std::array<std::array<std::size_t, barCoordinates>, maxModes> modeCoords {};
@@ -3476,7 +3417,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
             s.piezoHeldTarget += spared;
     }
     {
-        const BarVector spring = applyColumns(s.residualColumns, preload);
+        const BarVector spring = s.residualColumns.ApplyColumns(preload);
         for (std::size_t c = 0; c < barCoordinates; ++c)
             s.residualPast[c] -= spring[c];
     }
@@ -3798,14 +3739,14 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
             (Double2::Load(drive.data() + 2 * p) - Double2::Load(s.massPast.data() + 2 * p)).Store(net.data() + 2 * p);
-        alignas(16) BarVector rhs = applyColumns(y0, net);
+        alignas(16) BarVector rhs = y0.ApplyColumns(net);
 #if defined(__clang__)
 #pragma unroll
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
             (Double2::Load(rhs.data() + 2 * p) + Double2::Load(past.data() + 2 * p) + Double2::Load(s.residualPast.data() + 2 * p)).Store(rhs.data() + 2 * p);
-        const BarVector velocity = applyColumns(solve, rhs);
-        const BarVector stringLoad = applyColumns(zg, velocity);
+        const BarVector velocity = solve.ApplyColumns(rhs);
+        const BarVector stringLoad = zg.ApplyColumns(velocity);
         alignas(16) BarVector plateForce;
 #if defined(__clang__)
 #pragma unroll
@@ -3828,7 +3769,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         }
 
         {
-            const BarVector spring = applyColumns(s.residualColumns, plateForce);
+            const BarVector spring = s.residualColumns.ApplyColumns(plateForce);
             for (std::size_t p = 0; p < barCoordinates / 2; ++p)
                 (-Double2::Load(spring.data() + 2 * p)).Store(s.residualPast.data() + 2 * p);
         }

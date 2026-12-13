@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
@@ -995,29 +996,7 @@ static_assert(ModeBank::barCoordinates == static_cast<int>(barCoordinates) && Mo
 
 using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
 
-struct Random
-{
-    std::uint64_t state { 0x9e3779b97f4a7c15ull };
-    void seed(std::uint64_t value) noexcept { state = value ? value : 0x9e3779b97f4a7c15ull; }
-    std::uint64_t next() noexcept
-    {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        return state;
-    }
-    // Uniform in [-1, 1).
-    double bipolar() noexcept
-    {
-        return static_cast<double>(next() >> 11) * (2.0 / 9007199254740992.0) - 1.0;
-    }
-    // Standard normal (Box-Muller), cut at three deviations.
-    double gaussian() noexcept
-    {
-        const double u = (static_cast<double>(next() >> 11) + 1.0) * (1.0 / 9007199254740992.0);
-        return std::clamp(detail::squareRoot(-2.0 * math::Log(u)) * math::Cos(pi * bipolar()), -3.0, 3.0);
-    }
-};
+using Random = math::BoxMullerNoise;
 
 // Clamped-plate beam factors (Warburton, Proc. IMechE 168 (1954) 371): the
 // G and H of a clamped-clamped mode m in his approximate frequency formula.
@@ -1557,7 +1536,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     s.instrument = instrument;
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
-    s.random.seed(0x5eed1ac0ffeeull);
+    s.random.Seed(0x5eed1ac0ffeeull);
 
     // ---- The soundbox --------------------------------------------------
     const BodySpec& body = instrument.body;
@@ -1582,7 +1561,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     std::array<PlateMode, maxModes> plate {};
     int plateCount = 0;
     Random modeRandom;
-    modeRandom.seed(0xa1c0ffee12345ull);
+    modeRandom.Seed(0xa1c0ffee12345ull);
     const bool woodLosses = wood.lossAlong > 0.0;
     for (int m = 1; m <= 60; ++m)
         for (int n = 1; n <= 60; ++n)
@@ -1596,7 +1575,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
             double frequency = 0.5 * pi * math::Sqrt(stiffness / surfaceMass);
             // A real soundboard is no perfect rectangle: modes past the first
             // few scatter about the ideal plate's (a seeded, fixed draw).
-            const double scatter = modeRandom.bipolar();
+            const double scatter = modeRandom.Bipolar();
             if (m + n > 3)
                 frequency *= math::Exp(0.05 * scatter);
             const double loading = airLoading(frequency, m, n, a, b, surfaceMass);
@@ -1759,11 +1738,11 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const double sigma = subsonic ? 2.0 * radiated : std::min(1.0, radiated);
         const double multipole = soundSpeed / omega
             * math::Sqrt(4.0 * pi * a * b * sigma) * 0.5;
-        const double signLeft = modeRandom.bipolar() < 0.0 ? -1.0 : 1.0;
-        mode.multipoleLeft = multipole * signLeft * (0.7 + 0.3 * math::Abs(modeRandom.bipolar()));
-        const bool alike = 0.5 * (modeRandom.bipolar() + 1.0) < 0.5 * (1.0 + pairSameSign(k, b));
+        const double signLeft = modeRandom.Bipolar() < 0.0 ? -1.0 : 1.0;
+        mode.multipoleLeft = multipole * signLeft * (0.7 + 0.3 * math::Abs(modeRandom.Bipolar()));
+        const bool alike = 0.5 * (modeRandom.Bipolar() + 1.0) < 0.5 * (1.0 + pairSameSign(k, b));
         mode.multipoleRight = multipole * (alike ? signLeft : -signLeft)
-                            * (0.7 + 0.3 * math::Abs(modeRandom.bipolar()));
+                            * (0.7 + 0.3 * math::Abs(modeRandom.Bipolar()));
     }
 
     // The wood's own loss enters each top mode's damping as its departure
@@ -1831,8 +1810,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const double backAcross = backWood.eAcross * backCommon;
         const double backCross = backWood.poisson * backAcross + 2.0 * backWood.shear * hb * hb * hb / 12.0;
         Random backRandom, backEvenRandom;
-        backRandom.seed(0xba0cba0cba0cull);
-        backEvenRandom.seed(0xba0cba0cba0dull);
+        backRandom.Seed(0xba0cba0cba0cull);
+        backEvenRandom.Seed(0xba0cba0cba0dull);
         for (int m = 1; m <= 59; ++m)
             for (int n = 1; n <= 59; ++n)
             {
@@ -1844,7 +1823,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 double frequency = 0.5 * pi * math::Sqrt(stiffness / backSurfaceMass);
                 // The odd-odd modes keep the draws they had when only they
                 // met the air (before 0.8.0); the rest draw from their own.
-                const double scatter = (m % 2 == 1 && n % 2 == 1) ? backRandom.bipolar() : backEvenRandom.bipolar();
+                const double scatter = (m % 2 == 1 && n % 2 == 1) ? backRandom.Bipolar() : backEvenRandom.Bipolar();
                 if (m + n > 3)
                     frequency *= math::Exp(0.05 * scatter);
                 const double loading = airLoading(frequency, m, n, a, b, backSurfaceMass);
@@ -2089,11 +2068,11 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         for (const char* c = instrument.name; c && *c; ++c)
             hash = (hash ^ static_cast<unsigned char>(*c)) * 0x100000001b3ull;
         Random tuning;
-        tuning.seed(hash);
+        tuning.Seed(hash);
         double mean = 0.0;
         for (int index = 0; index < stringCount_; ++index)
         {
-            detune[static_cast<std::size_t>(index)] = 0.35 * tuning.gaussian();
+            detune[static_cast<std::size_t>(index)] = 0.35 * tuning.ClippedGaussian();
             mean += detune[static_cast<std::size_t>(index)];
         }
         mean /= stringCount_;
@@ -2790,7 +2769,7 @@ void AculyreEngine::reset() noexcept
     s.quietSamples = 0;
     s.stringsActive = false;
     s.controlCountdown = 0;
-    s.random.seed(0x5eed1ac0ffeeull);
+    s.random.Seed(0x5eed1ac0ffeeull);
     s.bend = s.bendTarget;
     s.output = s.outputTarget;
 }
@@ -3081,7 +3060,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
                                                    : voice.pitch[raise ? 1u : 0u].length;
     const double positionSpread = std::clamp(0.012 + 0.010 * (playingLength - 0.176) / (0.975 - 0.176),
                                              0.012, 0.022);
-    const double position = std::clamp(reach * controls.pluckPosition + positionSpread * s.random.gaussian(),
+    const double position = std::clamp(reach * controls.pluckPosition + positionSpread * s.random.ClippedGaussian(),
                                        0.02, 0.7);
     // The contact on one plane: the period the loop would bring to the
     // bridge next, each partial n scaled by exp(-hold (1 - cos 2 pi n x)),
@@ -3174,12 +3153,12 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     const std::size_t at = static_cast<std::size_t>(index);
     const bool lever = raise && instrument.leverTouch[at] > 0.0;
     const double touch = lever ? instrument.leverTouch[at] : string.touch;
-    const double forceDraw = s.random.gaussian();
+    const double forceDraw = s.random.ClippedGaussian();
     const double techniqueForce = controls.technique == Technique::Finger ? instrument.fingerForce : 1.0;
     const double force = instrument.pluckForce * techniqueForce * touch * math::Pow(v, 1.4)
                        * math::Exp(0.14 * forceDraw);
     const double angle = math::Asin(detail::squareRoot(std::clamp(controls.normalShare, 0.0, 1.0)))
-                       + 4.0 * pi / 180.0 * s.random.gaussian();
+                       + 4.0 * pi / 180.0 * s.random.ClippedGaussian();
     const double sinAngle = math::Sin(angle);
     const double normalShare = std::clamp(sinAngle * sinAngle, 0.01, 0.9);
 
@@ -3256,7 +3235,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         ? math::Pow(std::min(math::Pow(std::max(touch, 0.05), -1.2), 3.2), softRamp) : 1.0;
     release *= std::clamp(math::Pow(v / 0.5, -1.4 * 1.2), 0.4, 10.0)
              * math::Pow(softestSlip / hardestSlip, 1.0 - v) * softTouch
-             * math::Exp(0.4 * s.random.gaussian() - 1.2 * 0.14 * forceDraw);
+             * math::Exp(0.4 * s.random.ClippedGaussian() - 1.2 * 0.14 * forceDraw);
     if (realismEnhancements_ && release > 0.0)
     {
         const double nominalPos = std::clamp(reach * instrument.pluckPosition, 0.02, 0.7);

@@ -2826,9 +2826,7 @@ void AculyreEngine::applyPitch(int string, bool raised, int extensionKey) noexce
     voice.glidePerEnergy = pitch.glidePerEnergy;
     // The new round trip's window over the squares already held.
     voice.roundTrip = pitch.roundTrip;
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     voice.normal.apply(pitch.planes[0]);
     voice.parallel.apply(pitch.planes[1]);
     voice.dampingDirty = true;
@@ -2952,10 +2950,7 @@ void AculyreEngine::setControls(const PlayingControls& controls) noexcept
                     voice.parallel.currentPeriod = voice.parallel.loopDelay / ratio;
                     voice.roundTrip = std::clamp(
                         detail::nearest(sampleRate_ / (voice.frequency * ratio)), 1, delayCapacity - 1);
-                    voice.squaresSum = 0.0;
-                    for (int k = 1; k <= voice.roundTrip; ++k)
-                        voice.squaresSum += voice.squares[static_cast<std::size_t>(
-                            (voice.squaresIndex - k) & (delayCapacity - 1))];
+                    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
                     updateDamping(index);
                 }
             }
@@ -3265,9 +3260,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     // triangle's mean squared wave velocity, (c/2)^2 A^2 (1/x + 1/(L - x)) / L
     // in each plane) and the bend. The wave is laid over that period, so its
     // first round trip meets its own return.
-    double releasedEnergy = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        releasedEnergy += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    double releasedEnergy = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     releasedEnergy /= voice.roundTrip;
     for (int plane = 0; plane < 2; ++plane)
     {
@@ -3354,9 +3347,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         }
         preloadPlane(2.0 * voice.impedance * high, plane == 0);
     }
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     // The piezo strip was under the held force too. Its seat and its preamp
     // take it as resting on them, as the body does below: a finger holds a
     // string 56 ms at least (Chadefaux, above), ten of the 5 ms the preamp's
@@ -3616,19 +3607,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 voice.parallel.retuneHand(voice.parallelFrequency * ratio, sampleRate_);
                 // The mean follows the period the bend and the glide set.
                 const int roundTrip = std::clamp(detail::nearest(sampleRate_ / (voice.frequency * ratio)), 1, delayCapacity - 1);
-                while (voice.roundTrip < roundTrip)
-                {
-                    ++voice.roundTrip;
-                    voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                               & (delayCapacity - 1))];
-                }
-                while (voice.roundTrip > roundTrip)
-                {
-                    voice.squaresSum = std::max(0.0, voice.squaresSum
-                        - voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                 & (delayCapacity - 1))]);
-                    --voice.roundTrip;
-                }
+                History::ResizeEnergyWindow(voice.squares, voice.squaresIndex, roundTrip,
+                                            voice.roundTrip, voice.squaresSum);
                 if (voice.normal.unloadingLeft > 0 || voice.parallel.unloadingLeft > 0)
                     anyActive = true;
             }
@@ -3651,12 +3631,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
             const double vnSq = detail::magnitude(vn) > 1.0e-120 ? vn : 0.0;
             const double vpSq = detail::magnitude(vp) > 1.0e-120 ? vp : 0.0;
             const float square = State::StringVoice::squareOf(vnSq * vnSq + vpSq * vpSq);
-            float& slot = voice.squares[static_cast<std::size_t>(voice.squaresIndex)];
-            const float leaving = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                         & (delayCapacity - 1))];
-            voice.squaresSum = std::max(0.0, voice.squaresSum + static_cast<double>(square) - leaving);
-            slot = square;
-            voice.squaresIndex = (voice.squaresIndex + 1) & (delayCapacity - 1);
+            History::PushEnergy(voice.squares, voice.squaresIndex, voice.roundTrip,
+                                voice.squaresSum, square);
             double vnDrive = vn;
             double vpDrive = vp;
             if (voice.normal.unloadingLeft > 0)

@@ -53,6 +53,12 @@ reference recording below, dry.
 
 ## Version history
 
+- **0.13.24** (source candidate) — ProtocodusDSP 0.37.0 improves the
+  precision of the exponential calculations used in the string model.
+  Three of six 48 kHz demos changed slightly near the end. The largest
+  difference was 12 steps in 24-bit PCM. The new shared dispersion
+  calculation selected the same tuning coefficients across seven rates.
+  The controls, presets and session format are unchanged.
 - **0.13.23** (source candidate): at 2x and 4x oversampling the output
   decimator is now flat to 20 kHz at 44.1 kHz hosts, where it was 1.1 dB
   down at 19 kHz and 7.6 dB at 20 kHz. It is the kernel chosen for Ceres

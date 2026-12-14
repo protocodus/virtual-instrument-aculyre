@@ -1,6 +1,7 @@
 #include "AculyreEngine.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
@@ -59,6 +60,8 @@ constexpr double yokeRoundTripGain = 0.9995;
 // pitch bend: ceil(192000 / 13.75) = 13964 samples. The old 8192-sample
 // rings covered only unbent A0, and its bent pluck wrote past pluckWave.
 constexpr int delayCapacity = 16384;
+using History = protocodus::dsp::filters::WaveguideHistory<delayCapacity>;
+using LineTuning = protocodus::dsp::filters::WaveguideLineTuning;
 // The keys an artificial string plays past the instrument's own: the 88 of a
 // piano, A0 to C8 (owner, 2026-10-31).
 constexpr int lowestKey = 21;
@@ -86,7 +89,6 @@ using filters::BendingLossRate;
 using filters::DesignBendingLoss;
 using filters::DesignConstantLoss;
 using filters::LossSectionDesign;
-using filters::StretchedPartial;
 using filters::UnitDcSection;
 
 // Dispersion as `stages` identical first-order allpass sections (Rauhala and
@@ -100,34 +102,32 @@ using filters::UnitDcSection;
 // 21st fell 10 to 95 cents flat. Where partials past the 12th fall below
 // 5 kHz (strings under about 417 Hz), two to four second-order sections are
 // fitted with the first-order coefficient to every one of them
-// (refineDispersion).
+// (designDispersion).
+using filters::FirstOrderAllpassLag;
 using DispersionDesign = filters::StringDispersionDesign;
+static_assert(dispersionPairs == DispersionDesign::maxPairs);
 
-double firstOrderLag(double a, double omega) noexcept
-{
-    return filters::FirstOrderAllpassLag(a, omega);
-}
-
+// Two sections start near 1.25 and 2.5 kHz, 800 Hz wide (where a steel G3's
+// fit settles), and hold the steel lyre harp's strings within 2 cents. Where
+// a partial below 5 kHz still lands more than 2 cents from the law, a section
+// is added at 3 kHz, 800 Hz wide, and the fit resumes from where the last one
+// settled, up to four sections. At 48 kHz the gut lyre's D3 lands 25 cents
+// off with two, 11 with three and 4.2 with four, its E3 8.9 with two and 2.7
+// with three, the nylon G3 6.3 and 1.4. Fitted from scratch, a third section
+// settled at 0 Hz and left the D3 33 cents off. The design is kept only where
+// it beats the first-order one.
 DispersionDesign designDispersion(double fundamental, double inharmonicity, double sampleRate,
                                   bool refine = true) noexcept
 {
+    // Reserve eight samples for the Thiran section and loss filters.
+    // Reject positive proposals. An unconstrained fit on gut D4 stalled 6.8 cents out.
     const filters::StringDispersionOptions options {
-        maxDispersionStages,
-        8.0,
-        std::min(5000.0, 0.2 * sampleRate),
-        800.0,
-        { 1250.0, 2500.0, 3000.0, 3000.0 },
-        filters::DispersionBoundary::RejectPositive,
-        1.5
+        maxDispersionStages, 8.0, std::min(5000.0, 0.2 * sampleRate),
+        800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        filters::DispersionBoundary::RejectPositive, 1.5
     };
-    return filters::DesignStringDispersion(fundamental, inharmonicity, sampleRate, options, refine);
-}
-
-Complex lossSectionResponse(const LossSectionDesign& s, double omega) noexcept
-{
-    const Complex z1 = math::ExpI(-omega);
-    const Complex z2 = z1 * z1;
-    return (s.gain + s.n1 * z1 + s.n2 * z2) / (1.0 + s.a1 * z1 + s.a2 * z2);
+    return filters::DesignStringDispersion(
+        fundamental, inharmonicity, sampleRate, options, refine);
 }
 
 // The frequency ratios at which setup measures each loop's phase lag for the
@@ -189,10 +189,13 @@ static_assert(bendRatiosOnGrid(), "bendRatios steps by a quarter semitone from -
 
 // The line's whole samples for a delay of `samples`. Ordinary lines leave
 // the Thiran section in [1.3, 2.3), near its pure two-sample delay. Very
-// short lines instead use the continuous phase branches described below.
+// short lines keep the second-order fraction in (1, 2] so adjacent taps
+// meet at pure delays. Up to two samples the section is first-order.
+constexpr double firstOrderDelayCutoff = 2.0;
+
 int wholeFor(double samples) noexcept
 {
-    return filters::WaveguideLineTap(samples, 2.0);
+    return protocodus::dsp::filters::WaveguideLineTap(samples, firstOrderDelayCutoff);
 }
 
 // What sets one polarisation's pitch: its frequency, its filters and the
@@ -222,15 +225,9 @@ struct LoopDesign
     // so SecondOrderAllpassPhase's [0, 2*pi) wrap never fires.
     double filterLag(double omega) const noexcept
     {
-        double lag = 0.0;
-        for (int stage = 0; stage < dispersionStages; ++stage)
-            lag += firstOrderLag(dispersion, omega);
-        for (int k = 0; k < dispersionPairs; ++k)
-            lag += filters::SecondOrderAllpassPhase(pair[static_cast<std::size_t>(k)][0],
-                                                    pair[static_cast<std::size_t>(k)][1], omega);
-        lag -= math::Arg(lossSectionResponse(constantDesign, omega));
-        lag -= math::Arg(lossSectionResponse(bendingDesign, omega));
-        return lag;
+        using namespace protocodus::dsp::filters;
+        return StringFilterResponse(omega).Lag<StringAllpassPhase::Transfer>(
+            dispersionStages, dispersion, dispersionPairs, pair, constantDesign, bendingDesign);
     }
 };
 
@@ -301,20 +298,12 @@ struct Loop
     float* pending { nullptr };
     std::array<double, bendPoints> lagCycles {};
 
-    // Zeroes `length` slots of a ring from `start`, wrapping once.
-    static void clearRing(float* ring, int start, int length) noexcept
-    {
-        filters::WaveguideHistory<delayCapacity>::ClearSpan(ring, start, length);
-    }
-
     // Stops the wave and everything still on its way, keeping the pitch and
     // the hand's damping. A pluck's pending slots past pendingAhead are
     // already zero: each is cleared as it arrives.
-    void silence() noexcept
+    void silence(bool rewind = false) noexcept
     {
-        clearRing(line, write - reach, reach);
-        clearRing(pending, write, pendingAhead);
-        pendingAhead = 0;
+        History::Clear(line, pending, write, pendingAhead, reach, rewind);
         unloading = 0.0;
         unloadingLeft = 0;
         tx1 = tx2 = ty1 = ty2 = last = 0.0;
@@ -329,14 +318,8 @@ struct Loop
     // a harp about 1 ms (9 MB of stores), within one host block.
     void reset() noexcept
     {
-        silence();
-        // Back to where prepare() leaves the line, so a reset plays as a
-        // fresh instance does, sample for sample: nothing older than reach
-        // behind the new write is ever read, and silence() leaves pending
-        // all zero. setInstrument(), whose reach may be longer than the last
-        // one's, clears the whole rings.
-        write = 0;
-        clearRing(line, write - reach, reach);
+        // Clear pending arrivals at the old cursor and history only at zero.
+        silence(true);
         hand = {};
         damping = dampingTarget = 1.0;
         dampingRate = dampingFrequency = 0.0;
@@ -366,7 +349,7 @@ struct Loop
         samples = std::clamp(samples, 1.01, static_cast<double>(delayCapacity - 8));
         // At D=1 both orders are exactly one sample, so this boundary also
         // avoids a phase discontinuity when a live bend changes the order.
-        const bool shortLine = samples <= 2.0;
+        const bool shortLine = samples <= firstOrderDelayCutoff;
         const double current = samples - whole;
         if (samples >= 8.0 && !firstOrderThiran && current >= 1.1 && current < 2.3)
         {
@@ -412,14 +395,7 @@ struct Loop
                 dampingStep = 0.0;
             }
         }
-        float arriving = 0.0f;
-        if (pendingAhead > 0)
-        {
-            --pendingAhead;
-            float& slot = pending[static_cast<std::size_t>(write)];
-            arriving = slot;
-            slot = 0.0f;
-        }
+        const float arriving = History::Consume(pending, write, pendingAhead);
         y = y * gain * damping + arriving;
         last = y;
         return y;
@@ -1019,18 +995,6 @@ static_assert(ModeBank::barCoordinates == static_cast<int>(barCoordinates) && Mo
               "the bank is sized for the bar and the modes");
 
 using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
-using protocodus::dsp::modal::BridgeProducts;
-
-inline BarVector applyColumns(const BarMatrix& columns, const BarVector& v) noexcept
-{
-    return columns.ApplyColumns<BridgeProducts::MultiplyAdd>(v);
-}
-
-template <typename T, std::size_t N>
-std::array<std::array<T, N>, N> inverse(std::array<std::array<T, N>, N> a) noexcept
-{
-    return math::Inverse(a);
-}
 
 using Random = math::BoxMullerNoise;
 
@@ -1319,7 +1283,7 @@ struct AculyreEngine::State
 
         // Only the energy window's reach behind squaresIndex is ever read
         // (Loop::reach): older squares are overwritten before that.
-        void clearSquares() noexcept { Loop::clearRing(squares, squaresIndex - normal.reach, normal.reach); }
+        void clearSquares() noexcept { History::ClearSpan(squares, squaresIndex - normal.reach, normal.reach); }
 
         // How the bar's coordinates move the string's end normal to the top:
         // the heave, the rock at its lever, no sway, and each bend where it
@@ -2121,6 +2085,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const auto vi = static_cast<std::size_t>(index);
         State::StringVoice& voice = s.strings[vi];
         voice = {};
+        // A new design may reach farther back. Initialize every active
+        // ring once before applyPitch reads history, even on reactivation.
         s.loopLines[2 * vi].fill(0.0f);
         s.loopPending[2 * vi].fill(0.0f);
         s.loopLines[2 * vi + 1].fill(0.0f);
@@ -2240,9 +2206,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 // out, so its round trip decays exactly as designed; the
                 // sections then shape only the partials above it.
                 const double omega = 2.0 * pi * f0 / fs;
-                const double sectionsAtFundamental
-                    = math::Abs(lossSectionResponse(loop.constantDesign, omega))
-                    * math::Abs(lossSectionResponse(loop.bendingDesign, omega));
+                const double sectionsAtFundamental = filters::StringFilterResponse(omega)
+                    .Gain(loop.constantDesign, loop.bendingDesign);
                 loop.gain = math::Exp(-intrinsicDecay / f0) / sectionsAtFundamental;
                 // Dispersion (designDispersion), the line then solved so the
                 // fundamental is exact once the junction exists and the
@@ -2538,7 +2503,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                         sum += plateMobility[i][k] * others[k][j];
                     system[i][j] = sum;
                 }
-            const auto inverted = inverse(system);
+            const auto inverted = math::Inverse(system);
             std::array<Complex, barCoordinates> ype {};
             for (std::size_t i = 0; i < barCoordinates; ++i)
                 for (std::size_t k = 0; k < barCoordinates; ++k)
@@ -2616,25 +2581,22 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 const Complex zy = portLoad(frequency, plane);
                 return math::Arg((1.0 - zy) / (1.0 + zy));
             };
-            const auto thiranPhase = [] (int order, double a1, double a2, double omega) noexcept
-            {
-                return order == 1 ? firstOrderLag(a1, omega) : filters::Thiran2PhaseLag(a1, a2, omega);
+            const auto phase = [](int order, double a1, double a2, double omega) {
+                return order == 1 ? FirstOrderAllpassLag(a1, omega)
+                                  : filters::Thiran2PhaseLag(a1, a2, omega);
             };
             const double omega0 = 2.0 * pi * f0 / fs;
             const double lead0 = reflectionLead(omega0 * fs / (2.0 * pi));
             const double filter0 = loop.filterLag(omega0);
-            const auto tuningAt = [&] (double omega, double filter, double lead) noexcept
-            {
-                return filters::WaveguideLineTuning { omega, filter, lead, 2.0 };
-            };
-            loop.restLineDelay = tuningAt(omega0, filter0, lead0).Solve(1.01, delayCapacity - 16.0, thiranPhase);
+            const LineTuning rest { omega0, filter0, lead0, firstOrderDelayCutoff };
+            loop.restLineDelay = rest.Solve(1.01, delayCapacity - 16.0, phase);
             for (std::size_t k = 0; k < bendRatios.size(); ++k)
             {
                 const double omega = omega0 * bendRatios[k];
                 const double filter = k == bendPoints / 2 ? filter0 : loop.filterLag(omega);
                 const double lead = k == bendPoints / 2 ? lead0 : reflectionLead(omega * fs / (2.0 * pi));
-                const auto tuning = tuningAt(omega, filter, lead);
-                loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, thiranPhase)
+                const LineTuning tuning { omega, filter, lead, firstOrderDelayCutoff };
+                loop.lagCycles[k] = (tuning.Lag(loop.restLineDelay, phase)
                                      - omega * loop.restLineDelay) / (2.0 * pi);
                 // The normal near-two-sample fraction is an excellent phase
                 // approximation while retuning. Below eight line samples
@@ -2642,7 +2604,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 // shortest loops change order), so solve the actual phase.
                 const double period = loop.loopDelay / bendRatios[k];
                 if ((1.0 - loop.lagCycles[k]) * period < 8.0)
-                    loop.lagCycles[k] = 1.0 - tuning.Solve(1.01, delayCapacity - 16.0, thiranPhase) / period;
+                    loop.lagCycles[k] = 1.0 - tuning.Solve(1.01, delayCapacity - 16.0, phase) / period;
             }
         };
         for (int raised = 0; raised < 2; ++raised)
@@ -2761,14 +2723,6 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     controls.normalShare = instrument.normalShare;
     controls.room = instrument.room;
     setControls(controls);
-    // reset() clears only what a read can reach, and this instrument's reach
-    // may be longer than the last one's.
-    for (auto& ring : s.loopLines)
-        ring.fill(0.0f);
-    for (auto& ring : s.loopPending)
-        ring.fill(0.0f);
-    for (auto& ring : s.stringSquares)
-        ring.fill(0.0f);
     reset();
 }
 
@@ -2872,9 +2826,7 @@ void AculyreEngine::applyPitch(int string, bool raised, int extensionKey) noexce
     voice.glidePerEnergy = pitch.glidePerEnergy;
     // The new round trip's window over the squares already held.
     voice.roundTrip = pitch.roundTrip;
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     voice.normal.apply(pitch.planes[0]);
     voice.parallel.apply(pitch.planes[1]);
     voice.dampingDirty = true;
@@ -2998,10 +2950,7 @@ void AculyreEngine::setControls(const PlayingControls& controls) noexcept
                     voice.parallel.currentPeriod = voice.parallel.loopDelay / ratio;
                     voice.roundTrip = std::clamp(
                         detail::nearest(sampleRate_ / (voice.frequency * ratio)), 1, delayCapacity - 1);
-                    voice.squaresSum = 0.0;
-                    for (int k = 1; k <= voice.roundTrip; ++k)
-                        voice.squaresSum += voice.squares[static_cast<std::size_t>(
-                            (voice.squaresIndex - k) & (delayCapacity - 1))];
+                    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
                     updateDamping(index);
                 }
             }
@@ -3139,7 +3088,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         loop.pendingAhead = pendingAhead;
         loop.damping = damping;
         loop.dampingStep = dampingStep;
-        Loop::clearRing(loop.line, write, count);
+        History::ClearSpan(loop.line, write, count);
         detail::fingerContact(wave, kept, s.contactKernel, count, position, hold);
         double after = 0.0;
         for (int j = 0; j < count; ++j)
@@ -3311,9 +3260,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     // triangle's mean squared wave velocity, (c/2)^2 A^2 (1/x + 1/(L - x)) / L
     // in each plane) and the bend. The wave is laid over that period, so its
     // first round trip meets its own return.
-    double releasedEnergy = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        releasedEnergy += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    double releasedEnergy = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     releasedEnergy /= voice.roundTrip;
     for (int plane = 0; plane < 2; ++plane)
     {
@@ -3381,20 +3328,11 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         for (int k = 0; k < count; ++k)
             mean += wave[static_cast<std::size_t>(k)];
         mean /= count;
-        for (int k = 0; k < count; ++k)
-        {
-            const double value = wave[static_cast<std::size_t>(k)] - mean;
-            const auto slot = static_cast<std::size_t>((loop.write + k) & (delayCapacity - 1));
-            loop.pending[slot] += static_cast<float>(value);
-            loop.pendingAhead = std::max(loop.pendingAhead, k + 1);
-            if (k < voice.roundTrip)
-            {
-                float& square = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip + k)
-                                                                       & (delayCapacity - 1))];
-                const double valSq = detail::magnitude(value) > 1.0e-120 ? value : 0.0;
-                square += State::StringVoice::squareOf(valSq * valSq);
-            }
-        }
+        History::AddFirstTrip(wave.data(), count, mean, loop.pending, loop.write, loop.pendingAhead,
+                              voice.squares, voice.squaresIndex, voice.roundTrip, [](double value) {
+            const double sample = detail::magnitude(value) > 1.0e-120 ? value : 0.0;
+            return State::StringVoice::squareOf(sample * sample);
+        });
         // The periodic wave starts below the held force wherever the slip is
         // slow against the period: at C8 and velocity 32, at 0.08 of it. The
         // body held that force's whole deflection before the pluck and feels
@@ -3409,9 +3347,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         }
         preloadPlane(2.0 * voice.impedance * high, plane == 0);
     }
-    voice.squaresSum = 0.0;
-    for (int k = 1; k <= voice.roundTrip; ++k)
-        voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - k) & (delayCapacity - 1))];
+    voice.squaresSum = History::EnergySum(voice.squares, voice.squaresIndex, voice.roundTrip);
     // The piezo strip was under the held force too. Its seat and its preamp
     // take it as resting on them, as the body does below: a finger holds a
     // string 56 ms at least (Chadefaux, above), ten of the 5 ms the preamp's
@@ -3438,7 +3374,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
             s.piezoHeldTarget += spared;
     }
     {
-        const BarVector spring = applyColumns(s.residualColumns, preload);
+        const BarVector spring = s.residualColumns.ApplyColumns(preload);
         for (std::size_t c = 0; c < barCoordinates; ++c)
             s.residualPast[c] -= spring[c];
     }
@@ -3671,19 +3607,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 voice.parallel.retuneHand(voice.parallelFrequency * ratio, sampleRate_);
                 // The mean follows the period the bend and the glide set.
                 const int roundTrip = std::clamp(detail::nearest(sampleRate_ / (voice.frequency * ratio)), 1, delayCapacity - 1);
-                while (voice.roundTrip < roundTrip)
-                {
-                    ++voice.roundTrip;
-                    voice.squaresSum += voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                               & (delayCapacity - 1))];
-                }
-                while (voice.roundTrip > roundTrip)
-                {
-                    voice.squaresSum = std::max(0.0, voice.squaresSum
-                        - voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                 & (delayCapacity - 1))]);
-                    --voice.roundTrip;
-                }
+                History::ResizeEnergyWindow(voice.squares, voice.squaresIndex, roundTrip,
+                                            voice.roundTrip, voice.squaresSum);
                 if (voice.normal.unloadingLeft > 0 || voice.parallel.unloadingLeft > 0)
                     anyActive = true;
             }
@@ -3706,12 +3631,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
             const double vnSq = detail::magnitude(vn) > 1.0e-120 ? vn : 0.0;
             const double vpSq = detail::magnitude(vp) > 1.0e-120 ? vp : 0.0;
             const float square = State::StringVoice::squareOf(vnSq * vnSq + vpSq * vpSq);
-            float& slot = voice.squares[static_cast<std::size_t>(voice.squaresIndex)];
-            const float leaving = voice.squares[static_cast<std::size_t>((voice.squaresIndex - voice.roundTrip)
-                                                                         & (delayCapacity - 1))];
-            voice.squaresSum = std::max(0.0, voice.squaresSum + static_cast<double>(square) - leaving);
-            slot = square;
-            voice.squaresIndex = (voice.squaresIndex + 1) & (delayCapacity - 1);
+            History::PushEnergy(voice.squares, voice.squaresIndex, voice.roundTrip,
+                                voice.squaresSum, square);
             double vnDrive = vn;
             double vpDrive = vp;
             if (voice.normal.unloadingLeft > 0)
@@ -3760,14 +3681,14 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
             (Double2::Load(drive.data() + 2 * p) - Double2::Load(s.massPast.data() + 2 * p)).Store(net.data() + 2 * p);
-        alignas(16) BarVector rhs = applyColumns(y0, net);
+        alignas(16) BarVector rhs = y0.ApplyColumns(net);
 #if defined(__clang__)
 #pragma unroll
 #endif
         for (std::size_t p = 0; p < barCoordinates / 2; ++p)
             (Double2::Load(rhs.data() + 2 * p) + Double2::Load(past.data() + 2 * p) + Double2::Load(s.residualPast.data() + 2 * p)).Store(rhs.data() + 2 * p);
-        const BarVector velocity = applyColumns(solve, rhs);
-        const BarVector stringLoad = applyColumns(zg, velocity);
+        const BarVector velocity = solve.ApplyColumns(rhs);
+        const BarVector stringLoad = zg.ApplyColumns(velocity);
         alignas(16) BarVector plateForce;
 #if defined(__clang__)
 #pragma unroll
@@ -3790,7 +3711,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         }
 
         {
-            const BarVector spring = applyColumns(s.residualColumns, plateForce);
+            const BarVector spring = s.residualColumns.ApplyColumns(plateForce);
             for (std::size_t p = 0; p < barCoordinates / 2; ++p)
                 (-Double2::Load(spring.data() + 2 * p)).Store(s.residualPast.data() + 2 * p);
         }
@@ -4023,7 +3944,7 @@ double AculyreEngine::bridgeMobilityMagnitude(double frequency, double lever) co
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t j = 0; j < barCoordinates; ++j)
             system[i][j] = (i == j ? 1.0 : 0.0) + plateMobility[i][j] * s.barImpedance(omega, j);
-    const auto inverted = inverse(system);
+    const auto inverted = math::Inverse(system);
     Complex mobility = 0.0;
     for (std::size_t i = 0; i < barCoordinates; ++i)
         for (std::size_t k = 0; k < barCoordinates; ++k)

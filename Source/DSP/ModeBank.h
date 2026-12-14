@@ -2,6 +2,7 @@
 
 #include "DspMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Modal/ResonatorBlock.h"
 
 #include <array>
 #include <cstddef>
@@ -21,13 +22,11 @@ namespace aculyre::detail
 
 using Double2 = protocodus::dsp::math::Double2;
 using protocodus::dsp::math::MulAdd;
-using protocodus::dsp::math::MulSub;
 
 // Four floats as one 128-bit vector with natural 4-byte scalar alignment so
 // heap-allocated state stays within the 8-byte alignment ceiling.
 #if defined(__GNUC__) || defined(__clang__)
 typedef float Float4 __attribute__((vector_size(16), aligned(4), may_alias));
-typedef float Float2 __attribute__((vector_size(8), aligned(4), may_alias));
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
 inline Double2 widenLo(Float4 v) noexcept
 {
@@ -37,19 +36,9 @@ inline Double2 widenHi(Float4 v) noexcept
 {
     return { __builtin_convertvector(__builtin_shufflevector(v, v, 2, 3), Double2::Lanes) };
 }
-inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
-{
-    return __builtin_shufflevector(__builtin_convertvector(lo.v, Float2),
-                                   __builtin_convertvector(hi.v, Float2), 0, 1, 2, 3);
-}
 #else
 inline Double2 widenLo(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[0]), static_cast<double>(v[1])); }
 inline Double2 widenHi(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[2]), static_cast<double>(v[3])); }
-inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
-{
-    return Float4 { static_cast<float>(lo[0]), static_cast<float>(lo[1]),
-                    static_cast<float>(hi[0]), static_cast<float>(hi[1]) };
-}
 #endif
 // widenLo() and widenHi() at once: one conversion of all four, which GCC
 // turns into two cvtps2pd where it converts each half a float at a time.
@@ -71,11 +60,6 @@ struct Float4
 };
 inline Double2 widenLo(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[0]), static_cast<double>(v[1])); }
 inline Double2 widenHi(Float4 v) noexcept { return Double2::Of(static_cast<double>(v[2]), static_cast<double>(v[3])); }
-inline Float4 packFloat4(Double2 lo, Double2 hi) noexcept
-{
-    return Float4 { static_cast<float>(lo[0]), static_cast<float>(lo[1]),
-                    static_cast<float>(hi[0]), static_cast<float>(hi[1]) };
-}
 inline void widen(Float4 v, Double2& lo, Double2& hi) noexcept
 {
     lo = widenLo(v);
@@ -147,10 +131,13 @@ struct ModeBank
 };
 static_assert(alignof(ModeBank) <= 8, "ModeBank must fit within the 8-byte heap alignment ceiling");
 
+// Inline the width specializations so the caller can keep the radiation
+// accumulators in registers across the even, odd and mixed parts.
 template <int width>
-inline void stepPart(ModeBank& bank, const std::size_t* coords, const ModeBank::BarVector& force,
-                     int begin, int end, Double2 (&accLeft)[ModeBank::lanes / 2],
-                     Double2 (&accRight)[ModeBank::lanes / 2]) noexcept
+ACULYRE_FORCE_INLINE void stepPart(ModeBank& bank, const std::size_t* coords,
+                                   const ModeBank::BarVector& force, int begin, int end,
+                                   Double2 (&accLeft)[ModeBank::lanes / 2],
+                                   Double2 (&accRight)[ModeBank::lanes / 2]) noexcept
 {
     const float* sh0 = width > 0 ? bank.shape[coords[0]].data() + begin : nullptr;
     const Float4 f0 = width > 0 ? splatFloat4(static_cast<float>(force[coords[0]])) : splatFloat4(0.0f);
@@ -195,26 +182,11 @@ inline void stepPart(ModeBank& bank, const std::size_t* coords, const ModeBank::
         const Double2 sum3 = widenHi(sumF1);
 
         ModeBank::Group& g = *gp++;
-        Float4* const s1f = float4s(g.s1Float.data());
-
-        const Double2 y0 = sum0 + Double2::Load(g.s1.data());
-        const Double2 y1 = sum1 + Double2::Load(g.s1.data() + 2);
-        const Double2 y2 = sum2 + Double2::Load(g.s1.data() + 4);
-        const Double2 y3 = sum3 + Double2::Load(g.s1.data() + 6);
-        const Double2 n0 = MulSub(Double2::Load(g.s2.data()), Double2::Load(g.a1.data()), y0);
-        const Double2 n1 = MulSub(Double2::Load(g.s2.data() + 2), Double2::Load(g.a1.data() + 2), y1);
-        const Double2 n2 = MulSub(Double2::Load(g.s2.data() + 4), Double2::Load(g.a1.data() + 4), y2);
-        const Double2 n3 = MulSub(Double2::Load(g.s2.data() + 6), Double2::Load(g.a1.data() + 6), y3);
-        MulSub(-sum0, Double2::Load(g.a2.data()), y0).Store(g.s2.data());
-        MulSub(-sum1, Double2::Load(g.a2.data() + 2), y1).Store(g.s2.data() + 2);
-        MulSub(-sum2, Double2::Load(g.a2.data() + 4), y2).Store(g.s2.data() + 4);
-        MulSub(-sum3, Double2::Load(g.a2.data() + 6), y3).Store(g.s2.data() + 6);
-        n0.Store(g.s1.data());
-        n1.Store(g.s1.data() + 2);
-        n2.Store(g.s1.data() + 4);
-        n3.Store(g.s1.data() + 6);
-        s1f[0] = packFloat4(n0, n1);
-        s1f[1] = packFloat4(n2, n3);
+        const auto lower = protocodus::dsp::modal::AdvanceModes4(sum0, sum1, g.a1.data(), g.a2.data(),
+            g.s1.data(), g.s2.data(), g.s1Float.data());
+        const auto upper = protocodus::dsp::modal::AdvanceModes4(sum2, sum3, g.a1.data() + 4, g.a2.data() + 4,
+            g.s1.data() + 4, g.s2.data() + 4, g.s1Float.data() + 4);
+        const Double2 y0 = lower.low, y1 = lower.high, y2 = upper.low, y3 = upper.high;
         accLeft[0] = MulAdd(accLeft[0], Double2::Load(g.left.data()), y0);
         accLeft[1] = MulAdd(accLeft[1], Double2::Load(g.left.data() + 2), y1);
         accLeft[2] = MulAdd(accLeft[2], Double2::Load(g.left.data() + 4), y2);
@@ -479,19 +451,17 @@ inline void stepPartPrecise(ModeBank& bank, const std::size_t* coords, const Mod
         for (int v = 0; v < 4; ++v)
         {
             const std::size_t off = static_cast<std::size_t>(2 * v);
-            const Double2 y = sum[v] + Double2::Load(g.s1.data() + off);
-            const Double2 next = MulSub(Double2::Load(g.s2.data() + off), Double2::Load(g.a1.data() + off), y);
-            MulSub(-sum[v], Double2::Load(g.a2.data() + off), y).Store(g.s2.data() + off);
-            next.Store(g.s1.data() + off);
-            s1[v] = next;
+            const auto pair = protocodus::dsp::modal::AdvanceModePair(sum[v], g.a1.data() + off,
+                g.a2.data() + off, g.s1.data() + off, g.s2.data() + off);
+            const Double2 y = pair.output;
+            s1[v] = pair.next;
             accLeft[v] = MulAdd(accLeft[v], Double2::Load(g.left.data() + off), y);
             accRight[v] = MulAdd(accRight[v], Double2::Load(g.right.data() + off), y);
         }
         // Kept current for the Float4 kernels' pull when a pluck wakes the
         // strings.
-        Float4* const s1f = float4s(g.s1Float.data());
-        s1f[0] = packFloat4(s1[0], s1[1]);
-        s1f[1] = packFloat4(s1[2], s1[3]);
+        protocodus::dsp::math::ToFloat4(s1[0], s1[1]).Store(g.s1Float.data());
+        protocodus::dsp::math::ToFloat4(s1[2], s1[3]).Store(g.s1Float.data() + 4);
         for (int n = 0; n < width; ++n)
             partPull[n] += MulAdd(shape[n][0] * s1[0], shape[n][1], s1[1])
                          + MulAdd(shape[n][2] * s1[2], shape[n][3], s1[3]);

@@ -1,4 +1,6 @@
 #include "AculyreEngine.h"
+#include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringFilterResponse.h"
@@ -13,14 +15,24 @@
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
+#include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "FingerContact.h"
 #include "DspMath.h"
 #include "PluckRelease.h"
 #include "PolarizationRotation.h"
-#include "ModeBank.h"
 #include "StringContact.h"
 #include "PiezoCircuit.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ACULYRE_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define ACULYRE_FORCE_INLINE inline
+#endif
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ACULYRE_DISABLE_AVX2)
+#define ACULYRE_HAS_FUSED_KERNELS 1
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -248,19 +260,18 @@ struct Loop
     detail::StringContact hand {};
     double handRate { 0.0 };
     double gain { 1.0 };
-    double damping { 1.0 };
-    double dampingStep { 0.0 };
+    protocodus::dsp::control::LinearRamp damping {};
     // The wave that last arrived at the bridge.
     double last { 0.0 };
-    double dampingTarget { 1.0 };
     double dampingRate { 0.0 }, dampingFrequency { 0.0 };
     int dispersionPairs { 0 };
     std::array<std::array<double, 2>, aculyre::dispersionPairs> pair {};
-    std::array<std::array<double, 2>, aculyre::dispersionPairs> pairState {};
+    std::array<filters::SecondOrderAllpass<double>, aculyre::dispersionPairs> pairFilter {};
     double fraction { 0.0 };
     double thiranA1 { 0.0 }, thiranA2 { 0.0 };
     bool firstOrderThiran { false };
-    double tx1 { 0.0 }, tx2 { 0.0 }, ty1 { 0.0 }, ty2 { 0.0 };
+    filters::Thiran1<double> thiran1 {};
+    filters::Thiran2<double> thiran2 {};
     int dispersionStages { 0 };
     double dispersion { 0.0 };
     double dispersionCents { 0.0 };  // the design's worst partial error
@@ -306,9 +317,12 @@ struct Loop
         History::Clear(line, pending, write, pendingAhead, reach, rewind);
         unloading = 0.0;
         unloadingLeft = 0;
-        tx1 = tx2 = ty1 = ty2 = last = 0.0;
+        thiran1.Reset();
+        thiran2.Reset();
+        last = 0.0;
         dispersionState.fill(0.0);
-        pairState = {};
+        for (auto& filter : pairFilter)
+            filter.Reset();
         constantLoss.Reset();
         bendingLoss.Reset();
     }
@@ -321,9 +335,8 @@ struct Loop
         // Clear pending arrivals at the old cursor and history only at zero.
         silence(true);
         hand = {};
-        damping = dampingTarget = 1.0;
+        damping.Snap(1.0);
         dampingRate = dampingFrequency = 0.0;
-        dampingStep = 0.0;
         handRate = 0.0;
         setLineDelay(restLineDelay);
     }
@@ -365,10 +378,23 @@ struct Loop
         if (samples < 8.0 || firstOrderThiran || current < 1.1 || current >= 2.3)
         {
             whole = std::clamp(wholeFor(samples), 1, delayCapacity - 8);
-            tx1 = line[static_cast<std::size_t>((write - 1 - whole) & (delayCapacity - 1))];
-            tx2 = line[static_cast<std::size_t>((write - 2 - whole) & (delayCapacity - 1))];
+            const double x1 = line[static_cast<std::size_t>((write - 1 - whole) & (delayCapacity - 1))];
+            const double x2 = line[static_cast<std::size_t>((write - 2 - whole) & (delayCapacity - 1))];
+            thiran1.x1 = x1;
+            thiran2.x1 = x1;
+            thiran2.x2 = x2;
         }
         fraction = samples - whole;
+        if (shortLine != firstOrderThiran)
+        {
+            if (shortLine)
+                thiran1.y1 = thiran2.y1;
+            else
+            {
+                thiran2.y1 = thiran1.y1;
+                thiran2.y2 = thiran1.y1;
+            }
+        }
         firstOrderThiran = shortLine;
         if (firstOrderThiran)
         {
@@ -385,18 +411,9 @@ struct Loop
     double readTap() const noexcept { return line[static_cast<std::size_t>((write - whole) & (delayCapacity - 1))]; }
     double finishRead(double y) noexcept
     {
-        if (dampingStep != 0.0)
-        {
-            damping += dampingStep;
-            if ((dampingStep < 0.0 && damping <= dampingTarget)
-                || (dampingStep > 0.0 && damping >= dampingTarget))
-            {
-                damping = dampingTarget;
-                dampingStep = 0.0;
-            }
-        }
+        const double damp = damping.Next();
         const float arriving = History::Consume(pending, write, pendingAhead);
-        y = y * gain * damping + arriving;
+        y = y * gain * damp + arriving;
         last = y;
         return y;
     }
@@ -421,12 +438,8 @@ struct Loop
     double freeStep() noexcept
     {
         const double x = readTap();
-        double y = firstOrderThiran ? tx1 + thiranA1 * (x - ty1)
-                                    : tx2 + thiranA1 * (tx1 - ty1) + thiranA2 * (x - ty2);
-        tx2 = tx1;
-        tx1 = x;
-        ty2 = ty1;
-        ty1 = y;
+        double y = firstOrderThiran ? thiran1.Process(x, thiranA1)
+                                    : thiran2.Process(x, thiranA1, thiranA2);
         for (int stage = 0; stage < dispersionStages; ++stage)
         {
             double& state = dispersionState[static_cast<std::size_t>(stage)];
@@ -436,12 +449,9 @@ struct Loop
         }
         for (int k = 0; k < dispersionPairs; ++k)
         {
-            auto& st = pairState[static_cast<std::size_t>(k)];
-            const auto& c = pair[static_cast<std::size_t>(k)];
-            const double out = c[1] * y + st[0];
-            st[0] = c[0] * (y - out) + st[1];
-            st[1] = y - c[1] * out;
-            y = out;
+            const auto idx = static_cast<std::size_t>(k);
+            const auto& c = pair[idx];
+            y = pairFilter[idx].Process(y, c[0], c[1]);
         }
         y = bendingLoss.Process(constantLoss.Process(y));
         y = finishRead(y);
@@ -479,13 +489,15 @@ struct Loop
         dampingRate = rate;
         dampingFrequency = frequency;
         const double target = rate > 0.0 ? math::Exp(-rate / frequency) : 1.0;
-        if (target == dampingTarget)
+        if (target == damping.target)
             return;
-        dampingTarget = target;
-        const double steps = std::max(1.0, sampleRate / frequency);
-        dampingStep = (target - damping) / steps;
-        if (dampingStep == 0.0)
-            damping = target;
+        if (target == damping.value)
+        {
+            damping.Snap(target);
+            return;
+        }
+        const int steps = std::max(1, detail::nearest(sampleRate / frequency));
+        damping.AimNext(target, steps);
     }
 
     // The line delay that keeps the loop resonant at `ratio` times its own
@@ -517,7 +529,7 @@ struct Loop
         for (int stage = dispersionStages; stage < design.dispersionStages; ++stage)
             dispersionState[static_cast<std::size_t>(stage)] = 0.0;
         for (int k = dispersionPairs; k < design.dispersionPairs; ++k)
-            pairState[static_cast<std::size_t>(k)] = {};
+            pairFilter[static_cast<std::size_t>(k)].Reset();
         gain = design.gain;
         dispersionStages = design.dispersionStages;
         dispersion = design.dispersion;
@@ -556,9 +568,9 @@ struct LoopFilters
     std::array<int, capacity> byStages {}, byPairs {};
     std::array<int, maxDispersionStages> withStages {};
     std::array<int, dispersionPairs> withPairs {};
-    // Each loop's second-order sections (Loop::pair, pairState), by pair and
+    // Each loop's second-order sections (Loop::pair, pairFilter), by pair and
     // in byPairs order.
-    std::array<std::array<double, capacity>, dispersionPairs> pairC1 {}, pairC2 {}, pairS0 {}, pairS1 {};
+    std::array<std::array<double, capacity>, dispersionPairs> pairC1 {}, pairC2 {}, pairX1 {}, pairX2 {}, pairY1 {}, pairY2 {};
     std::array<double, capacity> dispersion {};
     std::array<std::array<double, capacity>, maxDispersionStages> stageState {};
     // The constant and the bending loss section, as UnitDcSection.
@@ -689,15 +701,33 @@ struct LoopFilters
         firstOrderThiran[i] = loop.firstOrderThiran;
         thiranA1[i] = loop.thiranA1;
         thiranA2[i] = loop.thiranA2;
-        tx1[i] = loop.tx1;
-        tx2[i] = loop.tx2;
+        if (loop.firstOrderThiran)
+        {
+            tx1[i] = loop.thiran1.x1;
+            ty1[i] = loop.thiran1.y1;
+        }
+        else
+        {
+            tx1[i] = loop.thiran2.x1;
+            tx2[i] = loop.thiran2.x2;
+            ty1[i] = loop.thiran2.y1;
+            ty2[i] = loop.thiran2.y2;
+        }
     }
     void scatterThiran(Loop& loop, std::size_t i) const noexcept
     {
-        loop.tx1 = tx1[i];
-        loop.tx2 = tx2[i];
-        loop.ty1 = ty1[i];
-        loop.ty2 = ty2[i];
+        if (loop.firstOrderThiran)
+        {
+            loop.thiran1.x1 = tx1[i];
+            loop.thiran1.y1 = ty1[i];
+        }
+        else
+        {
+            loop.thiran2.x1 = tx1[i];
+            loop.thiran2.x2 = tx2[i];
+            loop.thiran2.y1 = ty1[i];
+            loop.thiran2.y2 = ty2[i];
+        }
     }
 
     void gather(Loop* const* loops, int count) noexcept
@@ -730,8 +760,11 @@ struct LoopFilters
                     {
                         pairC1[k][j] = loops[i]->pair[k][0];
                         pairC2[k][j] = loops[i]->pair[k][1];
-                        pairS0[k][j] = loops[i]->pairState[k][0];
-                        pairS1[k][j] = loops[i]->pairState[k][1];
+                        const auto& f = loops[i]->pairFilter[k];
+                        pairX1[k][j] = f.x1;
+                        pairX2[k][j] = f.x2;
+                        pairY1[k][j] = f.y1;
+                        pairY2[k][j] = f.y2;
                     }
                 }
             withPairs[static_cast<std::size_t>(pairs - 1)] = n;
@@ -741,8 +774,6 @@ struct LoopFilters
         for (int i = 0; i < count; ++i)
         {
             gatherThiran(*loops[i], static_cast<std::size_t>(i));
-            ty1[static_cast<std::size_t>(i)] = loops[i]->ty1;
-            ty2[static_cast<std::size_t>(i)] = loops[i]->ty2;
             constantLoss.gather(loops[i]->constantLoss, static_cast<std::size_t>(i));
             bendingLoss.gather(loops[i]->bendingLoss, static_cast<std::size_t>(i));
         }
@@ -760,7 +791,14 @@ struct LoopFilters
         {
             Loop& loop = *loops[byPairs[static_cast<std::size_t>(j)]];
             for (std::size_t k = 0; k < static_cast<std::size_t>(loop.dispersionPairs); ++k)
-                loop.pairState[k] = { pairS0[k][static_cast<std::size_t>(j)], pairS1[k][static_cast<std::size_t>(j)] };
+            {
+                auto& f = loop.pairFilter[k];
+                const auto idx = static_cast<std::size_t>(j);
+                f.x1 = pairX1[k][idx];
+                f.x2 = pairX2[k][idx];
+                f.y1 = pairY1[k][idx];
+                f.y2 = pairY2[k][idx];
+            }
         }
         for (int i = 0; i < count; ++i)
         {
@@ -908,39 +946,54 @@ struct LoopFilters
                     break;
                 double* const c1 = pairC1[k].data();
                 double* const c2 = pairC2[k].data();
-                double* const s0 = pairS0[k].data();
-                double* const s1 = pairS1[k].data();
+                double* const x1 = pairX1[k].data();
+                double* const x2 = pairX2[k].data();
+                double* const y1 = pairY1[k].data();
+                double* const y2 = pairY2[k].data();
                 int j = 0;
                 for (; j + 3 < loopsWithPair; j += 4)
                 {
-                    const Double2 y0 = Double2::Load(sorted + j), y1 = Double2::Load(sorted + j + 2);
-                    const Double2 c20 = Double2::Load(c2 + j), c21 = Double2::Load(c2 + j + 2);
-                    const Double2 s00 = Double2::Load(s0 + j), s01 = Double2::Load(s0 + j + 2);
-                    const Double2 out0 = math::MulAdd(s00, c20, y0), out1 = math::MulAdd(s01, c21, y1);
+                    const Double2 in0 = Double2::Load(sorted + j), in1 = Double2::Load(sorted + j + 2);
                     const Double2 c10 = Double2::Load(c1 + j), c11 = Double2::Load(c1 + j + 2);
-                    const Double2 s10 = Double2::Load(s1 + j), s11 = Double2::Load(s1 + j + 2);
-                    math::MulAdd(s10, c10, y0 - out0).Store(s0 + j);
-                    math::MulAdd(s11, c11, y1 - out1).Store(s0 + j + 2);
-                    math::MulSub(y0, c20, out0).Store(s1 + j);
-                    math::MulSub(y1, c21, out1).Store(s1 + j + 2);
+                    const Double2 c20 = Double2::Load(c2 + j), c21 = Double2::Load(c2 + j + 2);
+                    const Double2 x10 = Double2::Load(x1 + j), x11 = Double2::Load(x1 + j + 2);
+                    const Double2 x20 = Double2::Load(x2 + j), x21 = Double2::Load(x2 + j + 2);
+                    const Double2 y10 = Double2::Load(y1 + j), y11 = Double2::Load(y1 + j + 2);
+                    const Double2 y20 = Double2::Load(y2 + j), y21 = Double2::Load(y2 + j + 2);
+                    const Double2 out0 = math::MulAdd(math::MulAdd(x20, c10, x10 - y10), c20, in0 - y20);
+                    const Double2 out1 = math::MulAdd(math::MulAdd(x21, c11, x11 - y11), c21, in1 - y21);
+                    x10.Store(x2 + j);
+                    x11.Store(x2 + j + 2);
+                    in0.Store(x1 + j);
+                    in1.Store(x1 + j + 2);
+                    y10.Store(y2 + j);
+                    y11.Store(y2 + j + 2);
+                    math::FlushDenormal(out0).Store(y1 + j);
+                    math::FlushDenormal(out1).Store(y1 + j + 2);
                     out0.Store(sorted + j);
                     out1.Store(sorted + j + 2);
                 }
                 for (; j + 1 < loopsWithPair; j += 2)
                 {
-                    const Double2 y = Double2::Load(sorted + j);
-                    const Double2 c2v = Double2::Load(c2 + j);
-                    const Double2 out = math::MulAdd(Double2::Load(s0 + j), c2v, y);
-                    math::MulAdd(Double2::Load(s1 + j), Double2::Load(c1 + j), y - out).Store(s0 + j);
-                    math::MulSub(y, c2v, out).Store(s1 + j);
+                    const Double2 in = Double2::Load(sorted + j);
+                    const Double2 x1v = Double2::Load(x1 + j), y1v = Double2::Load(y1 + j);
+                    const Double2 out = math::MulAdd(
+                        math::MulAdd(Double2::Load(x2 + j), Double2::Load(c1 + j), x1v - y1v),
+                        Double2::Load(c2 + j), in - Double2::Load(y2 + j));
+                    x1v.Store(x2 + j);
+                    in.Store(x1 + j);
+                    y1v.Store(y2 + j);
+                    math::FlushDenormal(out).Store(y1 + j);
                     out.Store(sorted + j);
                 }
                 for (; j < loopsWithPair; ++j)
                 {
-                    const double y = sorted[j];
-                    const double out = c2[j] * y + s0[j];
-                    s0[j] = c1[j] * (y - out) + s1[j];
-                    s1[j] = y - c2[j] * out;
+                    const double in = sorted[j];
+                    const double out = x2[j] + c1[j] * (x1[j] - y1[j]) + c2[j] * (in - y2[j]);
+                    x2[j] = x1[j];
+                    x1[j] = in;
+                    y2[j] = y1[j];
+                    y1[j] = math::FlushDenormal(out);
                     sorted[j] = out;
                 }
             }
@@ -970,9 +1023,8 @@ double bendShape(int bend, double u) noexcept
 {
     const double beta = bendBetas[static_cast<std::size_t>(bend)];
     const double z = 0.5 * (u + 1.0) * beta;
-    const auto coshValue = [] (double x) noexcept { return 0.5 * (math::Exp(x) + math::Exp(-x)); };
-    const double sigma = (coshValue(beta) - math::Cos(beta)) / (math::Sinh(beta) - math::Sin(beta));
-    return coshValue(z) + math::Cos(z) - sigma * (math::Sinh(z) + math::Sin(z));
+    const double sigma = (math::Cosh(beta) - math::Cos(beta)) / (math::Sinh(beta) - math::Sin(beta));
+    return math::Cosh(z) + math::Cos(z) - sigma * (math::Sinh(z) + math::Sin(z));
 }
 
 // One soundbox mode with unit modal mass: velocity per generalized force
@@ -990,9 +1042,10 @@ struct Mode
     double airShare { 0.0 };
 };
 
-using detail::ModeBank;
-static_assert(ModeBank::barCoordinates == static_cast<int>(barCoordinates) && ModeBank::maxModes == maxModes,
+using ModeBank = protocodus::dsp::modal::ModalBank<maxModes, 8, barCoordinates, 2>;
+static_assert(ModeBank::kMaxCoordinates == barCoordinates && ModeBank::kMaxModes == maxModes,
               "the bank is sized for the bar and the modes");
+static_assert(alignof(ModeBank) <= 8, "ModeBank must fit within the 8-byte heap alignment ceiling");
 
 using BarMatrix = protocodus::dsp::modal::BridgeMatrix<barCoordinates>;
 
@@ -1320,11 +1373,11 @@ struct AculyreEngine::State
     double pressureRight { 0.0 };
     double outputGain { 1.0 };
     double piezoGain { 0.0 };
-    double piezoMountZ1 { 0.0 }, piezoMountZ2 { 0.0 };
     // The part of each pluck's held force the piezo is spared hearing come
     // off (piezoThumpShare, noteOn), eased in and let go slowly.
-    double piezoHeldTarget { 0.0 }, piezoHeldZ1 { 0.0 }, piezoHeldZ2 { 0.0 };
-    double piezoHeldEase { 0.0 }, piezoHeldDecay { 1.0 };
+    protocodus::dsp::control::OnePoleSmoother piezoHeldTarget {};
+    protocodus::dsp::control::OnePoleSmoother piezoHeldZ1 {};
+    protocodus::dsp::control::OnePoleSmoother piezoHeldZ2 {};
     // Plucks whose spared force waits for their wave to reach the bridge.
     struct PiezoHeld { int samples; double force; };
     std::array<PiezoHeld, 8> piezoHeldQueue {};
@@ -1332,14 +1385,10 @@ struct AculyreEngine::State
     double releaseRate { 0.0 };
     double sympathyRate { 0.0 };
     double muteRate { 0.0 };
-    double bendTarget { 1.0 };
-    double bend { 1.0 };
-    double outputSmoothing { 0.0 };
-    double bendSmoothing { 0.0 };
+    protocodus::dsp::control::OnePoleSmoother bend { 1.0, 1.0, 0.0 };
 
-    std::array<double, 5> piezoMount { 1.0, 0.0, 0.0, 0.0, 0.0 };
-    std::array<double, 6> outputTarget {};
-    std::array<double, 6> output {};
+    filters::Biquad piezoMount {};
+    std::array<protocodus::dsp::control::OnePoleSmoother, 6> output {};
     std::array<std::array<double, AculyreEngine::latencySamples>, 2> microphoneDelay {};
 
     BarVector modalPast {};
@@ -1452,7 +1501,9 @@ void AculyreEngine::prepare(double sampleRate, const AculyreEngine* prepared)
 #if defined(ACULYRE_HAS_FUSED_KERNELS)
     state_->fusedProcess = math::HasAvx2Fma();
 #endif
-    state_->outputSmoothing = 1.0 - math::Exp(-1.0 / (0.01 * sampleRate_));
+    state_->bank.SetUseAvx2Fma(state_->fusedProcess);
+    for (auto& o : state_->output)
+        o.Prepare(sampleRate_, 10.0, o.target);
     // The piezo is Aculele's pickup system (Acustra's documented chain): an
     // element of 0.2 V/N at 1.45 nF, 3 m of cable, the ESP Project 202
     // preamp at a gain of 1.62 and a 1 MOhm DI. Ordinary playing is linear,
@@ -1470,9 +1521,11 @@ void AculyreEngine::prepare(double sampleRate, const AculyreEngine* prepared)
     // thump's band (it lies under 130 Hz), and 12 dB an octave down above,
     // so the half step it makes opens no pluck with a click. It lets go
     // over 2 s, far under anything the preamp's coupling passes.
-    state_->piezoHeldEase = 1.0 - math::Exp(-2.0 * pi * 500.0 / sampleRate_);
-    state_->piezoHeldDecay = math::Exp(-1.0 / (2.0 * sampleRate_));
-    state_->bendSmoothing = 1.0 - math::Exp(-controlPeriod / (0.01 * sampleRate_));
+    constexpr double piezoHeldTimeMs = 1000.0 / (2.0 * pi * 500.0);
+    state_->piezoHeldZ1.Prepare(sampleRate_, piezoHeldTimeMs, 0.0);
+    state_->piezoHeldZ2.Prepare(sampleRate_, piezoHeldTimeMs, 0.0);
+    state_->piezoHeldTarget.Prepare(sampleRate_, 2000.0, 0.0);
+    state_->bend.Prepare(sampleRate_ / controlPeriod, 10.0, state_->bend.target);
     if (stringCount_ > 0)
     {
         const PlayingControls controls = controls_;
@@ -2316,7 +2369,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     s.residualColumns = residual.Transposed();
     s.immediateMobility = y0m;
     ModeBank& bank = s.bank;
-    bank = {};
+    bank.ClearAll();
+    bank.SetUseAvx2Fma(s.fusedProcess);
     const auto meets = [] (const Mode& mode, bool even)
     {
         for (std::size_t c = 0; c < barCoordinates; ++c)
@@ -2324,6 +2378,9 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                 return true;
         return false;
     };
+    std::size_t bankCount = 0;
+    std::size_t evenEnd = 0;
+    std::size_t oddEnd = 0;
     for (int part = 0; part < 3; ++part)
     {
         for (int index = 0; index < s.modeCount; ++index)
@@ -2334,7 +2391,8 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
             const bool even = meets(mode, true), odd = meets(mode, false);
             if (part != (!odd ? 0 : !even ? 1 : 2))
                 continue;
-            const auto k = static_cast<std::size_t>(bank.count++);
+            if (bankCount >= ModeBank::kMaxModes)
+                break;
             // Its share of the volume acceleration (process()) carries the
             // k / 2fs of its bilinear design, k = w / tan(w / 2fs), and
             // the energy its bandwidth loses to the transform
@@ -2342,27 +2400,19 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
             const double omega = 2.0 * pi * mode.frequency;
             const double warp = omega / math::Tan(omega / (2.0 * fs)) / (2.0 * fs)
                               * bilinearEnergyGain(mode.frequency, mode.q, fs);
-            bank.setMode(k, mode.b0, mode.a1, mode.a2, mode.participation,
+            bank.SetMode(bankCount++, mode.b0, mode.a1, mode.a2,
+                         mode.participation.data(), barCoordinates,
                          mode.radiationLeft * warp, mode.radiationRight * warp);
         }
-        bank.count = (bank.count + ModeBank::lanes - 1) / ModeBank::lanes * ModeBank::lanes;
+        bankCount = std::min((bankCount + ModeBank::kLanes - 1) / ModeBank::kLanes * ModeBank::kLanes,
+                             ModeBank::kCapacity);
         if (part == 0)
-            bank.evenEnd = bank.count;
+            evenEnd = bankCount;
         else if (part == 1)
-            bank.oddEnd = bank.count;
+            oddEnd = bankCount;
     }
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-    {
-        bool met = false;
-        for (int index = 0; index < s.modeCount; ++index)
-            if (keepInBank[static_cast<std::size_t>(index)])
-                met = met || s.modes[static_cast<std::size_t>(index)].participation[c] != 0.0;
-        if (!met)
-            continue;
-        for (std::size_t part = 0; part < 3; ++part)
-            if (part == 2 || evenCoordinate(c) == (part == 0))
-                bank.coordinates[part][static_cast<std::size_t>(bank.coordinateCount[part]++)] = c;
-    }
+    bank.SetActiveDimensions(bankCount, barCoordinates);
+    bank.SetParityPartitions(evenEnd, oddEnd, true);
     BarMatrix zg {};
     for (int index = 0; index < stringCount_; ++index)
     {
@@ -2710,9 +2760,9 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const double d0 = n0;
         const double k = omega0 / math::Tan(std::min(0.49 * pi, 0.5 * omega0 / fs));
         const double a0 = d2 * k * k + d1 * k + d0;
-        s.piezoMount = { (n2 * k * k + n1 * k + n0) / a0, 2.0 * (n0 - n2 * k * k) / a0,
-                         (n2 * k * k - n1 * k + n0) / a0, 2.0 * (d0 - d2 * k * k) / a0,
-                         (d2 * k * k - d1 * k + d0) / a0 };
+        s.piezoMount.SetCoefficients({ (n2 * k * k + n1 * k + n0) / a0, 2.0 * (n0 - n2 * k * k) / a0,
+                                       (n2 * k * k - n1 * k + n0) / a0, 2.0 * (d0 - d2 * k * k) / a0,
+                                       (d2 * k * k - d1 * k + d0) / a0 });
     }
 
     s.outputGain = instrument.outputGain;
@@ -2748,7 +2798,7 @@ void AculyreEngine::reset() noexcept
         voice.dampingDirty = true;
     }
     s.clock = 0;
-    s.bank.clearState();
+    s.bank.Reset();
     s.modalPast = {};
     s.modalPastStale = true;
     s.massPast = {};
@@ -2760,8 +2810,10 @@ void AculyreEngine::reset() noexcept
     s.piezoCircuit.reset();
     s.microphoneDelay = {};
     s.microphoneCursor = 0;
-    s.piezoMountZ1 = s.piezoMountZ2 = 0.0;
-    s.piezoHeldTarget = s.piezoHeldZ1 = s.piezoHeldZ2 = 0.0;
+    s.piezoMount.Clear();
+    s.piezoHeldTarget.Snap(0.0);
+    s.piezoHeldZ1.Snap(0.0);
+    s.piezoHeldZ2.Snap(0.0);
     s.piezoHeldCount = 0;
     s.room.Reset();
     s.sustain = false;
@@ -2770,8 +2822,9 @@ void AculyreEngine::reset() noexcept
     s.stringsActive = false;
     s.controlCountdown = 0;
     s.random.Seed(0x5eed1ac0ffeeull);
-    s.bend = s.bendTarget;
-    s.output = s.outputTarget;
+    s.bend.Snap(s.bend.target);
+    for (auto& o : s.output)
+        o.Snap(o.target);
 }
 
 const InstrumentSpec& AculyreEngine::instrument() const noexcept { return state_->instrument; }
@@ -2922,17 +2975,22 @@ void AculyreEngine::setControls(const PlayingControls& controls) noexcept
         for (int index = 0; index < stringCount_; ++index)
             s.strings[static_cast<std::size_t>(index)].dampingDirty = true;
     if (c.pitchBend != previous.pitchBend)
-        s.bendTarget = math::Exp2(c.pitchBend / 12.0);
+        s.bend.SetTarget(math::Exp2(c.pitchBend / 12.0));
     // Mid/side: width 1 is the two microphones as they are.
-    s.outputTarget = { 0.5 * c.room, 0.5 * (1.0 + c.width), 0.5 * (1.0 - c.width), c.volume, c.piezo,
-                       c.piezoInverted ? -1.0 : 1.0 };
+    const std::array<double, 6> targets {
+        0.5 * c.room, 0.5 * (1.0 + c.width), 0.5 * (1.0 - c.width),
+        c.volume, c.piezo, c.piezoInverted ? -1.0 : 1.0
+    };
+    for (std::size_t i = 0; i < s.output.size(); ++i)
+        s.output[i].SetTarget(targets[i]);
     // A silent engine has nothing to glide: take the controls at once, as
     // process() does while idle, so the first pluck after prepare() sounds
     // as one after reset() does rather than fading in from zero.
     if (s.idle)
     {
-        s.output = s.outputTarget;
-        s.bend = s.bendTarget;
+        for (auto& o : s.output)
+            o.Snap(o.target);
+        s.bend.Snap(s.bend.target);
     }
     if (!c.levers && previous.levers)
         for (int index = 0; index < stringCount_; ++index)
@@ -2943,7 +3001,7 @@ void AculyreEngine::setControls(const PlayingControls& controls) noexcept
                 {
                     State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
                     const double ratio = (tensionModulation_
-                        ? 1.0 + voice.glidePerEnergy * voice.energy() : 1.0) * s.bend;
+                        ? 1.0 + voice.glidePerEnergy * voice.energy() : 1.0) * s.bend.current;
                     voice.normal.setLineDelay(voice.normal.lineDelayAt(ratio));
                     voice.parallel.setLineDelay(voice.parallel.lineDelayAt(ratio));
                     voice.normal.currentPeriod = voice.normal.loopDelay / ratio;
@@ -3077,7 +3135,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         // of `write` is the oldest history; it is cleared too, since a long
         // enough bent line on a full ring could reach it.
         const int write = loop.write, pendingAhead = loop.pendingAhead;
-        const double damping = loop.damping, dampingStep = loop.dampingStep;
+        const auto damping = loop.damping;
         double before = 0.0;
         for (int k = 0; k < count; ++k)
         {
@@ -3087,7 +3145,6 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         loop.write = write;
         loop.pendingAhead = pendingAhead;
         loop.damping = damping;
-        loop.dampingStep = dampingStep;
         History::ClearSpan(loop.line, write, count);
         detail::fingerContact(wave, kept, s.contactKernel, count, position, hold);
         double after = 0.0;
@@ -3272,7 +3329,7 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         releasedEnergy += length * length * frequency * frequency * amplitude * amplitude
                         * (1.0 / pluckPoint + 1.0 / (length - pluckPoint)) / length;
     }
-    const double releasedRatio = (tensionModulation_ ? 1.0 + voice.glidePerEnergy * releasedEnergy : 1.0) * s.bend;
+    const double releasedRatio = (tensionModulation_ ? 1.0 + voice.glidePerEnergy * releasedEnergy : 1.0) * s.bend.current;
     // The new wave must meet a loop of its own period immediately, including
     // when another string has kept the engine's control clock running.
     // Waiting for that clock left up to 15 samples at the previous pitch.
@@ -3354,10 +3411,10 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     // coupling takes to forget a force. Left out, every pluck opened on the
     // piezo with a step of the whole held force that no string made.
     {
-        const std::array<double, 5>& mount = s.piezoMount;
-        const double resting = preload[0] * (mount[0] + mount[1] + mount[2]) / (1.0 + mount[3] + mount[4]);
-        s.piezoMountZ1 += resting - mount[0] * preload[0];
-        s.piezoMountZ2 += mount[2] * preload[0] - mount[4] * resting;
+        const filters::Biquad& mount = s.piezoMount;
+        const double resting = preload[0] * (mount.b0 + mount.b1 + mount.b2) / (1.0 + mount.a1 + mount.a2);
+        s.piezoMount.z1 += resting - mount.b0 * preload[0];
+        s.piezoMount.z2 += mount.b2 * preload[0] - mount.a2 * resting;
         s.piezoCircuit.rest(resting);
         // 0.13.17 (owner, 2026-11-23: "lower the new bass-y thump by 50%"):
         // the strip hears only piezoThumpShare of the held force come off.
@@ -3371,38 +3428,14 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         if (s.piezoHeldCount < static_cast<int>(s.piezoHeldQueue.size()))
             s.piezoHeldQueue[static_cast<std::size_t>(s.piezoHeldCount++)] = { std::max(arrival, 0), spared };
         else
-            s.piezoHeldTarget += spared;
+            s.piezoHeldTarget.current += spared;
     }
     {
         const BarVector spring = s.residualColumns.ApplyColumns(preload);
         for (std::size_t c = 0; c < barCoordinates; ++c)
             s.residualPast[c] -= spring[c];
     }
-    ModeBank& bank = s.bank;
-    detail::Float4 pre[barCoordinates];
-    for (std::size_t c = 0; c < barCoordinates; ++c)
-        pre[c] = detail::splatFloat4(static_cast<float>(preload[c]));
-    for (int k = 0; k < bank.count; k += 4)
-    {
-        const auto m = static_cast<std::size_t>(k);
-        detail::Float4 modalF = detail::splatFloat4(0.0f);
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t c = 0; c < barCoordinates; ++c)
-            modalF += *detail::float4s(&bank.shape[c][m]) * pre[c];
-        auto& group = bank.groups[m / ModeBank::lanes];
-        const std::size_t lane = m % ModeBank::lanes;
-        const Double2 modal0 = Double2::Of(static_cast<double>(modalF[0]), static_cast<double>(modalF[1]));
-        const Double2 modal1 = Double2::Of(static_cast<double>(modalF[2]), static_cast<double>(modalF[3]));
-        (Double2::Load(&group.s1[lane]) - modal0).Store(&group.s1[lane]);
-        (Double2::Load(&group.s1[lane + 2]) - modal1).Store(&group.s1[lane + 2]);
-        (Double2::Load(&group.s2[lane]) - modal0).Store(&group.s2[lane]);
-        (Double2::Load(&group.s2[lane + 2]) - modal1).Store(&group.s2[lane + 2]);
-        *detail::float4s(&group.s1Float[lane]) = detail::Float4 {
-            static_cast<float>(group.s1[lane]), static_cast<float>(group.s1[lane + 1]),
-            static_cast<float>(group.s1[lane + 2]), static_cast<float>(group.s1[lane + 3]) };
-    }
+    s.bank.Preload(preload.data(), barCoordinates);
     s.modalPastStale = true;
     return repeat ? PressResult::repeated : PressResult::fresh;
 }
@@ -3460,7 +3493,7 @@ void AculyreEngine::sleep() noexcept
             voice.dampingDirty = true;
         }
     }
-    s.bank.clearState();
+    s.bank.Reset();
     s.modalPastStale = true;
     s.massPast = {};
     s.residualPast = {};
@@ -3471,8 +3504,10 @@ void AculyreEngine::sleep() noexcept
     s.piezoCircuit.reset();
     s.microphoneDelay = {};
     s.microphoneCursor = 0;
-    s.piezoMountZ1 = s.piezoMountZ2 = 0.0;
-    s.piezoHeldTarget = s.piezoHeldZ1 = s.piezoHeldZ2 = 0.0;
+    s.piezoMount.Clear();
+    s.piezoHeldTarget.Snap(0.0);
+    s.piezoHeldZ1.Snap(0.0);
+    s.piezoHeldZ2.Snap(0.0);
     s.piezoHeldCount = 0;
     s.room.Reset();
     s.stringsActive = false;
@@ -3518,8 +3553,9 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
     {
         std::fill(left, left + numSamples, 0.0f);
         std::fill(right, right + numSamples, 0.0f);
-        s.output = s.outputTarget;
-        s.bend = s.bendTarget;
+        for (auto& o : s.output)
+            o.Snap(o.target);
+        s.bend.Snap(s.bend.target);
         return;
     }
     const int count = stringCount_;
@@ -3556,7 +3592,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         if (s.controlCountdown-- <= 0)
         {
             s.controlCountdown = controlPeriod - 1;
-            s.bend += (s.bendTarget - s.bend) * s.bendSmoothing;
+            s.bend.Next();
             filters.constantLoss.flushTiny();
             filters.bendingLoss.flushTiny();
             bool anyActive = false;
@@ -3583,7 +3619,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 // squared slope stretches it, Delta f / f = EA <y'^2> / (4T);
                 // the pitch bend scales every string alike.
                 const double ratio = (tensionModulation_
-                    ? 1.0 + voice.glidePerEnergy * voice.energy() : 1.0) * s.bend;
+                    ? 1.0 + voice.glidePerEnergy * voice.energy() : 1.0) * s.bend.current;
                 voice.normal.currentPeriod = voice.normal.loopDelay / ratio;
                 voice.parallel.currentPeriod = voice.parallel.loopDelay / ratio;
                 const auto plane = static_cast<std::size_t>(2 * index);
@@ -3664,14 +3700,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         ModeBank& bank = s.bank;
         if (s.modalPastStale)
         {
-            s.modalPast = {};
-            for (std::size_t c = 0; c < barCoordinates; ++c)
-                for (int k = 0; k < bank.count; ++k)
-                {
-                    const auto m = static_cast<std::size_t>(k);
-                    s.modalPast[c] += static_cast<double>(bank.shape[c][m])
-                        * bank.groups[m / ModeBank::lanes].s1[m % ModeBank::lanes];
-                }
+            bank.ComputePull(s.modalPast.data(), barCoordinates);
             s.modalPastStale = false;
         }
         const BarVector& past = s.modalPast;
@@ -3717,15 +3746,11 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         }
         double radiatedLeft = 0.0, radiatedRight = 0.0;
         // Once the strings have died away, double precision, so that the
-        // tail can reach the sleep threshold (ModeBank.h).
+        // tail can reach the sleep threshold (ModalBank.h).
         if (!s.stringsActive)
-            detail::runModesPrecise(bank, plateForce, radiatedLeft, radiatedRight, s.modalPast);
-#if defined(ACULYRE_HAS_FUSED_KERNELS)
-        else if (fused)
-            detail::runModesFused(bank, plateForce, radiatedLeft, radiatedRight, s.modalPast);
-#endif
+            bank.RunModesPrecise(plateForce.data(), radiatedLeft, radiatedRight, s.modalPast.data());
         else
-            detail::runModes(bank, plateForce, radiatedLeft, radiatedRight, s.modalPast);
+            bank.Process(plateForce.data(), radiatedLeft, radiatedRight, s.modalPast.data());
 
         alignas(16) double normalPort[maxStrings];
         for (int index = 0; index < count; index += 2)
@@ -3771,61 +3796,47 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         s.previousRight = radiatedRight;
         s.pressureLeft = pressureLeft;
         s.pressureRight = pressureRight;
-        {
-            const Double2 smooth = Double2::Splat(s.outputSmoothing);
-#if defined(__clang__)
-#pragma unroll
-#endif
-            for (std::size_t p = 0; p < s.output.size() / 2; ++p)
-            {
-                Double2 out = Double2::Load(s.output.data() + 2 * p);
-                out = math::MulAdd(out, Double2::Load(s.outputTarget.data() + 2 * p) - out, smooth);
-                out.Store(s.output.data() + 2 * p);
-            }
-        }
+        for (auto& o : s.output)
+            o.Next();
         // The room runs even unsent, so turning it up meets a live tail.
         double wetLeft = 0.0, wetRight = 0.0;
         s.room.Process(0.5 * (pressureLeft + pressureRight), wetLeft, wetRight);
         // The piezo strip under the bar presses with the bar's whole force on
         // the top, so it hears the heave and not the rock; it runs unheard
         // too, for the same reason as the room.
-        const std::array<double, 5>& mount = s.piezoMount;
-        const double element = mount[0] * plateForce[0] + s.piezoMountZ1;
-        s.piezoMountZ1 = mount[1] * plateForce[0] - mount[3] * element + s.piezoMountZ2;
-        s.piezoMountZ2 = mount[2] * plateForce[0] - mount[4] * element;
+        const double element = s.piezoMount.Process(plateForce[0]);
         for (int i = 0; i < s.piezoHeldCount;)
         {
             auto& held = s.piezoHeldQueue[static_cast<std::size_t>(i)];
             if (held.samples-- > 0) { ++i; continue; }
-            s.piezoHeldTarget += held.force;
+            s.piezoHeldTarget.current += held.force;
             held = s.piezoHeldQueue[static_cast<std::size_t>(--s.piezoHeldCount)];
         }
-        s.piezoHeldTarget *= s.piezoHeldDecay;
-        s.piezoHeldZ1 += s.piezoHeldEase * (s.piezoHeldTarget - s.piezoHeldZ1);
-        s.piezoHeldZ2 += s.piezoHeldEase * (s.piezoHeldZ1 - s.piezoHeldZ2);
-        const double piezo = s.piezoCircuit.process(element + s.piezoHeldZ2);
+        s.piezoHeldZ1.SetTarget(s.piezoHeldTarget.Next());
+        s.piezoHeldZ2.SetTarget(s.piezoHeldZ1.Next());
+        const double piezo = s.piezoCircuit.process(element + s.piezoHeldZ2.Next());
         using detail::magnitude;
         const double level = std::max(s.outputGain * std::max(std::max(magnitude(pressureLeft), magnitude(pressureRight)),
                                                               std::max(magnitude(wetLeft), magnitude(wetRight))),
                                       s.piezoGain * magnitude(piezo));
         s.quietSamples = level > idleLevel ? 0 : s.quietSamples + 1;
-        const double outLeft = pressureLeft + s.output[0] * wetLeft;
-        const double outRight = pressureRight + s.output[0] * wetRight;
+        const double outLeft = pressureLeft + s.output[0].current * wetLeft;
+        const double outRight = pressureRight + s.output[0].current * wetRight;
         const double micLeft = s.microphoneDelay[0][static_cast<std::size_t>(s.microphoneCursor)];
         const double micRight = s.microphoneDelay[1][static_cast<std::size_t>(s.microphoneCursor)];
         s.microphoneDelay[0][static_cast<std::size_t>(s.microphoneCursor)]
-            = s.outputGain * (s.output[1] * outLeft + s.output[2] * outRight);
+            = s.outputGain * (s.output[1].current * outLeft + s.output[2].current * outRight);
         s.microphoneDelay[1][static_cast<std::size_t>(s.microphoneCursor)]
-            = s.outputGain * (s.output[1] * outRight + s.output[2] * outLeft);
+            = s.outputGain * (s.output[1].current * outRight + s.output[2].current * outLeft);
         s.microphoneCursor = (s.microphoneCursor + 1) % AculyreEngine::latencySamples;
         // Which way the element is wired is a choice: this way round, a
         // blend with the microphones adds in the low mids instead of
         // cancelling there. The sign glides through zero over the outputs'
         // 10 ms when the player flips it, so a flip under a ringing note
         // does not click.
-        const double pickup = -s.output[5] * s.piezoGain * piezo;
-        const double blend = s.output[4];
-        const double volume = s.output[3];
+        const double pickup = -s.output[5].current * s.piezoGain * piezo;
+        const double blend = s.output[4].current;
+        const double volume = s.output[3].current;
         // Unlimited: the Performer's output stage keeps it under full scale.
         // Written so that either end of the blend is exactly one source.
         // Under 1e-15 (-300 dBFS) it is zero. The softest pluck under a full

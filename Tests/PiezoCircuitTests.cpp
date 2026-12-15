@@ -37,14 +37,11 @@ struct PiezoCircuitTestAccess
         return engine.outputVolts();
     }
     static double chain(PiezoCircuit& engine, double force) { return engine.process(force); }
-    static std::array<double, 4> slowStates(const PiezoCircuit& engine)
+    static std::array<double, 4> slowStates(const protocodus::dsp::circuits::PiezoPreamp& preamp)
     {
-        return Shared::SlowStates(engine.preamp_);
+        return Shared::SlowStates(preamp);
     }
-    static std::vector<double> state(const PiezoCircuit& engine)
-    {
-        return Shared::States(engine.preamp_);
-    }
+    static bool isQuiet(const PiezoCircuit& engine) { return engine.preamp_.IsQuiet(); }
 };
 } // namespace aculyre
 
@@ -558,6 +555,8 @@ void testOverload()
     for (std::size_t level = 0; level < amplitudes.size(); ++level)
     {
         auto engine = engineAt(rate);
+        protocodus::dsp::circuits::PiezoPreamp ref;
+        ref.Prepare(rate);
         const auto force = [&] (double t)
         {
             if (t <= 0.0 || t >= length)
@@ -574,8 +573,13 @@ void testOverload()
         std::vector<std::array<double, 5>> states(static_cast<std::size_t>(samples));
         for (long i = 0; i < samples; ++i)
         {
-            vout[static_cast<std::size_t>(i)] = Access::volts(*engine, force(static_cast<double>(i) / rate));
-            const auto slow = Access::slowStates(*engine);
+            const double f = force(static_cast<double>(i) / rate);
+            vout[static_cast<std::size_t>(i)] = Access::volts(*engine, f);
+            const double refVolts = ref.Process(Design::voltsPerNewton * (std::abs(f) < 5.0e-12 ? 0.0 : f));
+            if (!Access::isQuiet(*engine))
+                expect(std::abs(vout[static_cast<std::size_t>(i)] - refVolts) <= 1.0e-15,
+                       "GatedPiezoPreamp wrapper output differs from PiezoPreamp during overload");
+            const auto slow = Access::slowStates(ref);
             states[static_cast<std::size_t>(i)] = { slow[0], slow[1], slow[2],
                 static_cast<double>(engine->probe().bufferInput), 0.0 };
         }
@@ -658,8 +662,12 @@ void testSilenceAndGuards()
             const double gate = amplitude < 20.0 ? 5.0 : 7.0;
             expect(seconds <= gate, "piezo chain took " + std::to_string(seconds)
                                         + " s to reach exact silence at " + std::to_string(rate));
-            for (double value : Access::state(*engine))
-                expect(value == 0.0, "piezo chain kept state after reaching silence");
+            expect(Access::isQuiet(*engine), "piezo chain did not enter quiet state");
+            expect(engine->outputVolts() == 0.0, "piezo chain kept output after reaching silence");
+            const auto probe = engine->probe();
+            expect(probe.openCircuit == 0.0 && probe.jack == 0.0
+                   && probe.bufferInput == 0.0 && probe.gainStageDrive == 0.0,
+                   "piezo chain kept probe state after reaching silence");
             std::cout << "Piezo chain silent " << seconds << " s after a cut at "
                       << amplitude << " N, " << rate << " Hz\n";
         }

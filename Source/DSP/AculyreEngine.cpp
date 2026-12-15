@@ -390,10 +390,7 @@ struct Loop
             if (shortLine)
                 thiran1.y1 = thiran2.y1;
             else
-            {
                 thiran2.y1 = thiran1.y1;
-                thiran2.y2 = thiran1.y1;
-            }
         }
         firstOrderThiran = shortLine;
         if (firstOrderThiran)
@@ -438,8 +435,16 @@ struct Loop
     double freeStep() noexcept
     {
         const double x = readTap();
-        double y = firstOrderThiran ? thiran1.Process(x, thiranA1)
-                                    : thiran2.Process(x, thiranA1, thiranA2);
+        double y = 0.0;
+        if (firstOrderThiran)
+        {
+            thiran2.y2 = thiran1.y1;
+            y = thiran1.Process(x, thiranA1);
+        }
+        else
+        {
+            y = thiran2.Process(x, thiranA1, thiranA2);
+        }
         for (int stage = 0; stage < dispersionStages; ++stage)
         {
             double& state = dispersionState[static_cast<std::size_t>(stage)];
@@ -705,6 +710,7 @@ struct LoopFilters
         {
             tx1[i] = loop.thiran1.x1;
             ty1[i] = loop.thiran1.y1;
+            ty2[i] = loop.thiran2.y2;
         }
         else
         {
@@ -720,6 +726,7 @@ struct LoopFilters
         {
             loop.thiran1.x1 = tx1[i];
             loop.thiran1.y1 = ty1[i];
+            loop.thiran2.y2 = ty2[i];
         }
         else
         {
@@ -2370,7 +2377,6 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
     s.immediateMobility = y0m;
     ModeBank& bank = s.bank;
     bank.ClearAll();
-    bank.SetUseAvx2Fma(s.fusedProcess);
     const auto meets = [] (const Mode& mode, bool even)
     {
         for (std::size_t c = 0; c < barCoordinates; ++c)
@@ -2412,6 +2418,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
             oddEnd = bankCount;
     }
     bank.SetActiveDimensions(bankCount, barCoordinates);
+    bank.SetUseAvx2Fma(s.fusedProcess);
     bank.SetParityPartitions(evenEnd, oddEnd, true);
     BarMatrix zg {};
     for (int index = 0; index < stringCount_; ++index)

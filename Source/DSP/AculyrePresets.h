@@ -259,6 +259,10 @@ constexpr BodySpec gutLyreBody {
 // (0.481265475 to 0.492471108). The harps stay inside the bound unchanged.
 // 0.13.18: with the longer room, the gut pickup reads 1.002 dB below its
 // microphones. A 0.10 dB pickup output trim restores the factory balance.
+// 0.13.25: with ProtocodusDSP v0.101.1 (ParaunitaryScatter default-on in
+// LongCaptureRoom), the gut microphones sit at -10.6 VU vs -11.7 VU piezo;
+// a +0.25 dB pickup trim (0.498173655 -> 0.512718936) restores balance inside
+// the 1.0 dB engine bound and 1.5 dB Rack bound.
 inline constexpr InstrumentSpec lyreHarpSteel {
     "Lyre Harp", steelWire, 27, detail::lyreHarpSteel, detail::lyreHarpBody,
     Technique::Finger, 0.27, 0.25, 2.0, 0.35, 2.182, 0.699058973, 0.8 * 2.429 / 2.182,
@@ -275,7 +279,7 @@ inline constexpr InstrumentSpec lyreHarpNylon {
 
 inline constexpr InstrumentSpec gutLyre {
     "Gut Lyre", naturalGut, 16, detail::gutLyreStrings, detail::gutLyreBody,
-    Technique::Finger, 0.11, 0.3, 2.5, 0.35, 2.498, 0.498173655, 0.8 * 2.716 / 2.498,
+    Technique::Finger, 0.11, 0.3, 2.5, 0.35, 2.498, 0.512718936, 0.8 * 2.716 / 2.498,
     // leverTouch (above)
     {{ 0.50, 0.42, 0, 0.51, 0.86, 0, 0.58, 0.46, 0.45, 0, 0.52, 0.82, 0, 0.81, 0.61, 1.00 }}
 };

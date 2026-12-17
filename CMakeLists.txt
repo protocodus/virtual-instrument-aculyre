@@ -40,10 +40,15 @@ if(NOT MSVC)
 endif()
 
 # The Rack toolchain is C++17 without exceptions: prove the DSP builds there.
-add_library(AculyreDSPCxx17 STATIC Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp)
-set_target_properties(AculyreDSPCxx17 PROPERTIES CXX_STANDARD 17)
 if(NOT MSVC)
+    add_library(AculyreDSPCxx17 OBJECT Source/DSP/AculyreEngine.cpp Source/DSP/AculyrePerformer.cpp)
+    target_include_directories(AculyreDSPCxx17 PRIVATE Source/DSP)
+    set_target_properties(AculyreDSPCxx17 PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(AculyreDSPCxx17 PRIVATE -fno-exceptions -fno-rtti -fno-builtin -Wall -Wextra -Werror)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(AculyreDSPCxx17 PRIVATE -fnew-alignment=8 -fno-aligned-allocation -Wover-aligned)
+    endif()
 endif()
 
 if(ACULYRE_BUILD_TOOLS)

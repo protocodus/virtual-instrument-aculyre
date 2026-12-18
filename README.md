@@ -53,16 +53,16 @@ reference recording below, dry.
 
 ## Version history
 
-- **0.13.25** (source candidate) — Updated `External/ProtocodusDSP` to `v0.105.0`
-  (`58bc6e2`), bringing in `ParaunitaryScatter` default-on room diffusion and
-  `PlayerLoadedQ` body damping from `v0.101.1`–`v0.102.0` along with the
-  `+0.25 dB` Gut Lyre pickup trim (`0.498173655` to `0.512718936`) so all three
-  presets' typical finger levels stay within 1 dB between microphones and piezo
-  (`-10.6..-10.9 VU` mics, `-11.0..-11.4 VU` piezo) and hardest chords remain
-  below `0 VU` / `-1.5 dBFS`. Re-rendered the committed README audio demos and
-  verified all 88 keys (A0–C8) sound at true pitch with Release,
-  ASan+UBSan+`float-cast-overflow`, scalar-lane, and freestanding `-fno-builtin`
-  (`arm64` + `x86_64`) verification passing.
+- **1.0.0** (2026-12-18) — First 1.0.0 release, pinning `External/ProtocodusDSP`
+  at `v0.105.0` (`58bc6e2`) and folding in the `0.13.25` candidate:
+  `ParaunitaryScatter` default-on room diffusion and `PlayerLoadedQ` body
+  damping (`v0.101.1`–`v0.102.0`), plus the `+0.25 dB` Gut Lyre pickup trim
+  (`0.498173655` to `0.512718936`) so all three presets' typical finger levels
+  stay within 1 dB between microphones and piezo (`-10.6..-10.9 VU` mics,
+  `-11.0..-11.4 VU` piezo) and hardest chords remain below `0 VU` /
+  `-1.5 dBFS`. Includes the re-rendered README audio demos and verified 88-key
+  (A0–C8) true-pitch, Release, ASan+UBSan+`float-cast-overflow`, scalar-lane,
+  and freestanding `-fno-builtin` (`arm64` + `x86_64`) checks.
 - **0.13.24** (source candidate) — ProtocodusDSP 0.37.0 improves the
   precision of the exponential calculations used in the string model.
   Three of six 48 kHz demos changed slightly near the end. The largest

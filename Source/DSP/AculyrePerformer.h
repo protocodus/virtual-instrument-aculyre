@@ -48,6 +48,9 @@ public:
     void setInstrument(int index) noexcept;
     // Applies to every instrument, so a switch keeps the player's settings.
     void setControls(const PlayingControls& controls) noexcept;
+    // Setup/ablation toggle for A-F physical-realism listening comparisons.
+    void setPhysicalRealism(const PhysicalRealismConfig& config);
+    [[nodiscard]] const PhysicalRealismConfig& physicalRealism() const noexcept { return physicalRealism_; }
     void noteOn(int midiNote, float velocity) noexcept;
     void noteOff(int midiNote) noexcept;
     void setSustain(bool down) noexcept;
@@ -117,6 +120,7 @@ private:
     int silentPushes_ { 0 };
     int factor_ { 1 };
     PlayingControls controls_ {};
+    PhysicalRealismConfig physicalRealism_ {};
     bool sustain_ { false };
     int active_ { 0 };
     // Each instrument's level in steps of the fade, 0 to fadeLength_ (engine

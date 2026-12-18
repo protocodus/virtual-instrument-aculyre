@@ -24,6 +24,7 @@
 #include "PolarizationRotation.h"
 #include "StringContact.h"
 #include "PiezoCircuit.h"
+#include "PhysicalRealismUpgrades.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define ACULYRE_FORCE_INLINE __attribute__((always_inline)) inline
@@ -1409,7 +1410,22 @@ struct AculyreEngine::State
     Random random {};
     PluckReport lastPluck {};
 
+    InstrumentSpec baseInstrument {};
     InstrumentSpec instrument {};
+
+    std::array<protocodus::dsp::physics::UnilateralFretObstacle, maxStrings> leverPins {};
+    std::array<double, maxStrings> leverPinHpState {};
+    double leverPinHpG { 0.3 };
+    std::array<detail::StringAxialCoupler, maxStrings> axialCouplers {};
+    std::array<double, maxStrings> stringRigidity {};
+    std::array<float, maxStrings> stringAxialLoss {};
+    protocodus::dsp::physics::SavNonlinearOscillator tieBarSav {};
+    double tieBarSavStiffness { 0.0 };
+    double tieBarSavDamping { 0.0 };
+    double tieBarBreakSine { 0.0 };
+    bool tieBarHasArch { false };
+    std::array<double, maxStrings> leverPinNextVel {};
+    detail::StudioStereoMicCapture studioMics {};
 
     // Stagger each 64 KB ring by 32 floats (128 bytes, one Apple Silicon L1D
     // line / two x86 lines) so lockstep `write` and `squaresIndex` cursors
@@ -1429,6 +1445,9 @@ struct AculyreEngine::State
     std::array<double, delayCapacity> contactWave {};
     std::array<double, delayCapacity> contactKept {};
     std::array<double, delayCapacity> contactKernel {};
+    std::array<std::array<std::array<float, detail::TieBarAxialConstants::kHistorySize>, 2>, maxStrings> axialDispRings {};
+    std::array<float, 256> pickDispScratch {};
+    std::array<float, 256> pickVelScratch {};
 
     State() noexcept
     {
@@ -1520,7 +1539,7 @@ void AculyreEngine::prepare(double sampleRate, const AculyreEngine* prepared)
     if (stringCount_ > 0)
     {
         const PlayingControls controls = controls_;
-        setInstrument(state_->instrument);
+        setInstrument(state_->baseInstrument);
         setControls(controls);
     }
 }
@@ -1574,9 +1593,15 @@ double sineCosineOverlap(int m, int p, double length) noexcept
 
 } // namespace
 
-void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
+void AculyreEngine::setInstrument(const InstrumentSpec& rawInstrument)
 {
     State& s = *state_;
+    s.baseInstrument = rawInstrument;
+    InstrumentSpec instrument = rawInstrument;
+    if (physicalRealism_.scaledSoundboxAndComplianceSlip)
+        instrument.body = detail::ScaledSoundboxAndSlip::makeScaledBody(rawInstrument.body, rawInstrument.stringCount);
+    else
+        detail::ScaledSoundboxAndSlip::restoreBaseline16BoxIfUnscaled(instrument);
     s.instrument = instrument;
     const double fs = sampleRate_;
     stringCount_ = std::clamp(instrument.stringCount, 1, maxStrings);
@@ -2158,6 +2183,15 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
         const double bendD2 = bendingDiameter * bendingDiameter;
         const double secondMoment = pi * (bendD2 * bendD2) / 64.0;
         const double modulus = material.youngModulus + material.modulusPerStress * voice.tension / area;
+        s.stringRigidity[vi] = modulus * area;
+        s.stringAxialLoss[vi] = wound
+            ? detail::TieBarAxialConstants::kWoundSteelAxialLoss
+            : static_cast<float>(std::max<double>(detail::TieBarAxialConstants::kPlainSteelAxialLoss,
+                                                  material.lossModulus / modulus));
+        s.axialDispRings[vi][0].fill(0.0f);
+        s.axialDispRings[vi][1].fill(0.0f);
+        s.axialCouplers[vi].reset(s.axialDispRings[vi][0], s.axialDispRings[vi][1]);
+        s.leverPins[vi].Reset();
         // A wound string's friction acts on its tension's share of each
         // partial's energy, 1 / (1 + B n^2), as its bending loss acts on the
         // rest: (delta_W + eta B n^2) / (1 + B n^2) = delta_W + (eta -
@@ -2763,6 +2797,32 @@ void AculyreEngine::setInstrument(const InstrumentSpec& instrument)
                                        (d2 * k * k - d1 * k + d0) / a0 });
     }
 
+    s.tieBarHasArch = body.holeRadius > 0.0;
+    s.tieBarBreakSine = s.tieBarHasArch
+        ? detail::TieBarAxialConstants::kHarpBreakSine
+        : detail::TieBarAxialConstants::kLyreBreakSine;
+    {
+        const double savMass = std::max(1.0e-5, 0.5 * body.bridgeMass);
+        const double savStiffRaw = (detail::TieBarAxialConstants::kSeatStiffnessPerMetre * barLength) / 3.0;
+        const double maxSavFreq = std::min(16000.0, 0.42 * fs);
+        const double rawSavFreq = math::Sqrt(savStiffRaw / savMass) / (2.0 * pi);
+        const double savFreq = std::clamp(rawSavFreq, 200.0, maxSavFreq);
+        s.tieBarSavStiffness = savMass * (2.0 * pi * savFreq) * (2.0 * pi * savFreq);
+        protocodus::dsp::physics::SavOscillatorParams savParams {};
+        savParams.mass = savMass;
+        savParams.frequencyHz = savFreq;
+        savParams.damping = (2.0 * pi * savFreq) / woodQ(savFreq);
+        s.tieBarSavDamping = savMass * savParams.damping;
+        savParams.cubicStiffness = s.tieBarSavStiffness / std::max(h * h, 1.0e-8);
+        savParams.shiftEnergy = detail::TieBarAxialConstants::kSavShiftEnergy;
+        savParams.driftRegRate = detail::TieBarAxialConstants::kSavDriftRegRate;
+        s.tieBarSav.Prepare(fs);
+        s.tieBarSav.SetParameters(savParams);
+    }
+    s.leverPinHpG = math::Tan(pi * std::min(detail::SharpingLeverPinModel::kPinReboundCornerHz, 0.40 * fs) / fs);
+    s.leverPinHpState.fill(0.0);
+    s.studioMics.prepare(fs, microphoneDistance, microphoneSpacing, b, soundSpeed);
+
     s.outputGain = instrument.outputGain;
     s.piezoGain = instrument.piezoGain;
     PlayingControls controls {};
@@ -2794,7 +2854,14 @@ void AculyreEngine::reset() noexcept
         voice.lastOnset = 0;
         voice.upStroke = false;
         voice.dampingDirty = true;
+        const auto si = static_cast<std::size_t>(index);
+        s.leverPins[si].Reset();
+        s.leverPinHpState[si] = 0.0;
+        s.axialCouplers[si].reset(s.axialDispRings[si][0], s.axialDispRings[si][1]);
     }
+    s.tieBarSav.Reset();
+    s.leverPinNextVel.fill(0.0);
+    s.studioMics.reset();
     s.clock = 0;
     s.bank.Reset();
     s.modalPast = {};
@@ -2881,6 +2948,17 @@ void AculyreEngine::applyPitch(int string, bool raised, int extensionKey) noexce
     voice.normal.apply(pitch.planes[0]);
     voice.parallel.apply(pitch.planes[1]);
     voice.dampingDirty = true;
+
+    const auto si = static_cast<std::size_t>(string);
+    const InstrumentSpec& inst = state_->instrument;
+    const bool pinEngaged = physicalRealism_.sharpingLeverPinContact && raised && (extensionKey < 0);
+    detail::SharpingLeverPinModel::configureForPitch(
+        state_->leverPins[si], pinEngaged, sampleRate_, voice.impedance,
+        voice.length, voice.tension, inst.pluckForce, inst.fingerForce,
+        inst.leverTouch[si], inst.pluckPosition, inst.normalShare);
+    state_->axialCouplers[si].configure(
+        sampleRate_, voice.length, voice.tension, voice.linearMass,
+        state_->stringRigidity[si], state_->stringAxialLoss[si]);
 }
 
 // Every hand on the string: the palm on all strings, one loss per round
@@ -2942,6 +3020,19 @@ void AculyreEngine::setRealismEnhancements(bool enabled) noexcept
         state_->updateSaddleRotation(stringCount_, realismEnhancements_);
         for (int index = 0; index < stringCount_; ++index)
             state_->strings[static_cast<std::size_t>(index)].dampingDirty = true;
+    }
+}
+
+void AculyreEngine::setPhysicalRealism(const PhysicalRealismConfig& config)
+{
+    if (physicalRealism_ == config)
+        return;
+    physicalRealism_ = config;
+    if (state_ && stringCount_ > 0)
+    {
+        const PlayingControls savedControls = controls_;
+        setInstrument(state_->baseInstrument);
+        setControls(savedControls);
     }
 }
 
@@ -3281,8 +3372,10 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     // soft plucks also follow each string's touch through the D^1.2 law
     // (capped at 3.2, after Acukoto 0.25.11; Docs/decisions.md, 2026-11-14).
     const double softRamp = v < 0.5 ? std::min(1.0, (0.5 - v) / 0.19) : 0.0;
-    const double softTouch = softRamp > 0.0
-        ? math::Pow(std::min(math::Pow(std::max(touch, 0.05), -1.2), 3.2), softRamp) : 1.0;
+    const double softTouch = physicalRealism_.scaledSoundboxAndComplianceSlip
+        ? detail::ScaledSoundboxAndSlip::softSlipFactor(v, playingLength, voice.tension)
+        : (softRamp > 0.0
+            ? math::Pow(std::min(math::Pow(std::max(touch, 0.05), -1.2), 3.2), softRamp) : 1.0);
     release *= std::clamp(math::Pow(v / 0.5, -1.4 * 1.2), 0.4, 10.0)
              * math::Pow(softestSlip / hardestSlip, 1.0 - v) * softTouch
              * math::Exp(0.4 * s.random.ClippedGaussian() - 1.2 * 0.14 * forceDraw);
@@ -3373,10 +3466,23 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
             : release;
         const double high = 0.5 * waveSpeed * amplitude / pluckPoint;
         const double low = -0.5 * waveSpeed * amplitude / (length - pluckPoint);
-        const double tau = planeRelease * sampleRate_;
+        double tau = planeRelease * sampleRate_;
+        if (physicalRealism_.chadefauxReleaseAndTieBar)
+        {
+            tau = detail::computeTipSlipTauSamples(controls.technique, tau, sampleRate_,
+                                                   waveSpeed, amplitude, pluckPoint, length);
+        }
         const int count = detail::releasedPluck(wave, period, position, high, low, tau);
         const double stiffStartOffset = detail::applyStiffBending(wave, period, position, high, low, tau,
                                                                   voice.inharmonicity);
+        if (physicalRealism_.chadefauxReleaseAndTieBar)
+        {
+            const double tuned48kPeriod = 48000.0 / (frequency * releasedRatio);
+            detail::addChadefauxVelocityPulse(wave, count, period, tuned48kPeriod, sampleRate_,
+                                              controls.technique, v, position, length, amplitude,
+                                              tau, voice.inharmonicity,
+                                              s.pickDispScratch, s.pickVelScratch);
+        }
         // The held triangle has zero mean slope. Remove only accumulated
         // floating-point residue; the continuous release itself preserves DC.
         double mean = 0.0;
@@ -3423,6 +3529,8 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         // strings' own wave on it is unchanged.
         const double spared = (1.0 - piezoThumpShare) * resting;
         const int arrival = static_cast<int>(position * sampleRate_ / (2.0 * voice.frequency));
+        if (physicalRealism_.chadefauxReleaseAndTieBar && tensionModulation_)
+            s.axialCouplers[at].trigger(arrival, s.axialDispRings[at][0], s.axialDispRings[at][1]);
         if (s.piezoHeldCount < static_cast<int>(s.piezoHeldQueue.size()))
             s.piezoHeldQueue[static_cast<std::size_t>(s.piezoHeldCount++)] = { std::max(arrival, 0), spared };
         else
@@ -3490,7 +3598,14 @@ void AculyreEngine::sleep() noexcept
             voice.plucked = false;
             voice.dampingDirty = true;
         }
+        const auto si = static_cast<std::size_t>(index);
+        s.leverPins[si].Reset();
+        s.leverPinHpState[si] = 0.0;
+        s.axialCouplers[si].reset(s.axialDispRings[si][0], s.axialDispRings[si][1]);
     }
+    s.tieBarSav.Reset();
+    s.leverPinNextVel.fill(0.0);
+    s.studioMics.reset();
     s.bank.Reset();
     s.modalPastStale = true;
     s.massPast = {};
@@ -3593,6 +3708,8 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
             s.bend.Next();
             filters.constantLoss.flushTiny();
             filters.bendingLoss.flushTiny();
+            if (physicalRealism_.studioMicrophoneCapture)
+                s.studioMics.flushTiny();
             bool anyActive = false;
             for (int index = 0; index < count; ++index)
             {
@@ -3650,12 +3767,15 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
             nyquistPole = anyActive ? 1.0 : bleedPole;
         }
 
+        const bool runAxial = physicalRealism_.chadefauxReleaseAndTieBar && tensionModulation_;
+        double totalTiePull = 0.0;
         filters.read(loops, 2 * count, wave);
         Double2 d0 = Double2::Splat(0.0), d1 = Double2::Splat(0.0), d2 = Double2::Splat(0.0),
                 d3 = Double2::Splat(0.0), d4 = Double2::Splat(0.0);
         for (int index = 0; index < count; ++index)
         {
-            State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+            const auto si = static_cast<std::size_t>(index);
+            State::StringVoice& voice = s.strings[si];
             const double vn = voice.normal.finishRead(wave[static_cast<std::size_t>(2 * index)]);
             const double vp = voice.parallel.finishRead(wave[static_cast<std::size_t>(2 * index + 1)]);
             normalIn[index] = vn;
@@ -3675,12 +3795,26 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 vpDrive += voice.parallel.unload();
             if (realismEnhancements_)
             {
-                const auto& rotation = saddleRotation[static_cast<std::size_t>(index)];
+                const auto& rotation = saddleRotation[si];
                 const double normal = vnDrive;
                 vnDrive = rotation.normalForce(normal, vpDrive);
                 vpDrive = rotation.parallelForce(normal, vpDrive);
             }
-            const double* const c = coupling[static_cast<std::size_t>(index)].data();
+            if (physicalRealism_.sharpingLeverPinContact && s.leverPinNextVel[si] != 0.0)
+            {
+                vnDrive += s.leverPinNextVel[si];
+                s.leverPinNextVel[si] = 0.0;
+            }
+            if (runAxial && s.axialCouplers[si].active)
+            {
+                const double fAxial = s.axialCouplers[si].step(
+                    vn, vp, voice.normal.currentPeriod, voice.parallel.currentPeriod,
+                    voice.energy() > detail::TieBarAxialConstants::kActiveEnergyThreshold,
+                    s.axialDispRings[si][0], s.axialDispRings[si][1]);
+                if (fAxial != 0.0)
+                    totalTiePull += fAxial * s.tieBarBreakSine;
+            }
+            const double* const c = coupling[si].data();
             const Double2 n = Double2::Splat(vnDrive);
             d0 = math::MulAdd(d0, Double2::Load(c), n);
             d1 = math::MulAdd(d1, Double2::Load(c + 2), Double2::Of(vpDrive, vnDrive));
@@ -3694,6 +3828,19 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         d2.Store(drive.data() + 4);
         d3.Store(drive.data() + 6);
         d4.Store(drive.data() + 8);
+        if (runAxial && (totalTiePull != 0.0 || !s.tieBarSav.IsSilent()))
+        {
+            // Dynamic inertial/torsional arch reaction -m_sav * q''_sav = F_tie - k_sav*q - c_sav*q':
+            // vanishes as (f / f_sav)^2 below 3 kHz (preserving fundamental tuning and
+            // quarter-pluck modal nodes) while coupling 5-10 kHz longitudinal wire modes
+            // and the 6.2-7.1 kHz maple tie-bar arch resonance into the soundboard.
+            const double qSav = s.tieBarSav.Step(totalTiePull);
+            const double fInertial = totalTiePull
+                - (s.tieBarSavStiffness * qSav + s.tieBarSavDamping * s.tieBarSav.Velocity());
+            drive[0] += fInertial;
+            if (s.tieBarHasArch && s.bendCount >= 2)
+                drive[4] += detail::TieBarAxialConstants::kArchBendCoupling * fInertial;
+        }
 
         ModeBank& bank = s.bank;
         if (s.modalPastStale)
@@ -3770,8 +3917,31 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                                                              : normalPort[index];
             const double parallelMotion = realismEnhancements_ ? rotation.parallelMotion(normalPort[index], velocity[2])
                                                                : velocity[2];
-            voice.normal.writeSample(normalIn[index] - normalMotion);
-            voice.parallel.writeSample(parallelIn[index] - parallelMotion);
+            double normalOut = normalIn[index] - normalMotion;
+            double parallelOut = parallelIn[index] - parallelMotion;
+            if (physicalRealism_.sharpingLeverPinContact && voice.raised && voice.extensionKey < 0)
+            {
+                const auto si = static_cast<std::size_t>(index);
+                auto& pin = s.leverPins[si];
+                const double dv = pin.Step(normalOut);
+                double& hpState = s.leverPinHpState[si];
+                if (dv != 0.0 || hpState != 0.0)
+                {
+                    normalOut += detail::SharpingLeverPinModel::kLoopScatterShare * dv;
+                    const double hp = (dv - hpState) / (1.0 + s.leverPinHpG);
+                    hpState = math::FlushTiny(hpState + 2.0 * s.leverPinHpG * hp, 1.0e-30);
+                    parallelOut -= detail::SharpingLeverPinModel::kCamCrossPolarization * hp;
+                    s.leverPinNextVel[si] = -detail::SharpingLeverPinModel::kYokeArmTransmission * hp;
+                }
+                if (!pin.InContact() && detail::magnitude(normalOut) < 1.0e-30
+                    && detail::magnitude(pin.Displacement()) < 1.0e-30)
+                {
+                    pin.Reset();
+                    hpState = 0.0;
+                }
+            }
+            voice.normal.writeSample(normalOut);
+            voice.parallel.writeSample(parallelOut);
             if (voice.normal.hand.share > 0.0)
             {
                 voice.normal.touch();
@@ -3813,13 +3983,20 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
         s.piezoHeldZ1.SetTarget(s.piezoHeldTarget.Next());
         s.piezoHeldZ2.SetTarget(s.piezoHeldZ1.Next());
         const double piezo = s.piezoCircuit.process(element + s.piezoHeldZ2.Next());
+        double outLeft = pressureLeft + s.output[0].current * wetLeft;
+        double outRight = pressureRight + s.output[0].current * wetRight;
+        if (physicalRealism_.studioMicrophoneCapture)
+        {
+            s.studioMics.process(pressureLeft, pressureRight,
+                                 s.output[0].current, wetLeft, wetRight,
+                                 outLeft, outRight);
+        }
         using detail::magnitude;
-        const double level = std::max(s.outputGain * std::max(std::max(magnitude(pressureLeft), magnitude(pressureRight)),
-                                                              std::max(magnitude(wetLeft), magnitude(wetRight))),
-                                      s.piezoGain * magnitude(piezo));
+        const double micPeak = std::max(std::max(magnitude(pressureLeft), magnitude(pressureRight)),
+                                        std::max(std::max(magnitude(wetLeft), magnitude(wetRight)),
+                                                 std::max(magnitude(outLeft), magnitude(outRight))));
+        const double level = std::max(s.outputGain * micPeak, s.piezoGain * magnitude(piezo));
         s.quietSamples = level > idleLevel ? 0 : s.quietSamples + 1;
-        const double outLeft = pressureLeft + s.output[0].current * wetLeft;
-        const double outRight = pressureRight + s.output[0].current * wetRight;
         const double micLeft = s.microphoneDelay[0][static_cast<std::size_t>(s.microphoneCursor)];
         const double micRight = s.microphoneDelay[1][static_cast<std::size_t>(s.microphoneCursor)];
         s.microphoneDelay[0][static_cast<std::size_t>(s.microphoneCursor)]

@@ -23,7 +23,7 @@ namespace aculyre
 {
 
 inline constexpr int maxStrings = 28;
-inline constexpr int maxModes = 400;
+inline constexpr int maxModes = 512;
 
 struct StringMaterial
 {
@@ -171,6 +171,42 @@ struct PlayingControls
     bool levers { false };
 };
 
+// Runtime/setup configuration toggles isolating each physical-model upgrade
+// (C, D, E, F) or enabling all four together (B, the default) against the
+// 1.0.0 baseline (A, baseline()).
+struct PhysicalRealismConfig
+{
+    // Mechanism C: Chadefaux rolling stick-slip PickRelease velocity pulse +
+    // passive nonlinear acute-angle tie-bar longitudinal tension coupling.
+    bool chadefauxReleaseAndTieBar { true };
+    // Mechanism D: Physically scaled 27-string harp soundbox & bridge-bar span
+    // at setup time + physical string-compliance/tension pp finger slip law.
+    bool scaledSoundboxAndComplianceSlip { true };
+    // Mechanism E: Engaged sharping-lever cam/pin unilateral Hunt-Crossley
+    // contact (UnilateralFretObstacle), active strictly when a lever is raised.
+    bool sharpingLeverPinContact { true };
+    // Mechanism F: Physical 17 cm stereo studio cardioid microphone capsules +
+    // proximity & rigid-sphere near-field cues on the mic path (piezo dry).
+    bool studioMicrophoneCapture { true };
+
+    static constexpr PhysicalRealismConfig allEnabled() noexcept { return {}; }
+    static constexpr PhysicalRealismConfig baseline() noexcept
+    {
+        return { false, false, false, false };
+    }
+    constexpr bool operator==(const PhysicalRealismConfig& other) const noexcept
+    {
+        return chadefauxReleaseAndTieBar == other.chadefauxReleaseAndTieBar
+            && scaledSoundboxAndComplianceSlip == other.scaledSoundboxAndComplianceSlip
+            && sharpingLeverPinContact == other.sharpingLeverPinContact
+            && studioMicrophoneCapture == other.studioMicrophoneCapture;
+    }
+    constexpr bool operator!=(const PhysicalRealismConfig& other) const noexcept
+    {
+        return !(*this == other);
+    }
+};
+
 class AculyreEngine
 {
 public:
@@ -211,6 +247,8 @@ public:
     void setTensionModulation(bool enabled) noexcept { tensionModulation_ = enabled; }
     void setRealismEnhancements(bool enabled) noexcept;
     [[nodiscard]] bool realismEnhancements() const noexcept { return realismEnhancements_; }
+    void setPhysicalRealism(const PhysicalRealismConfig& config);
+    [[nodiscard]] const PhysicalRealismConfig& physicalRealism() const noexcept { return physicalRealism_; }
 
     void process(float* left, float* right, int numSamples) noexcept;
 
@@ -303,6 +341,7 @@ private:
     int stringCount_ { 0 };
     bool tensionModulation_ { true };
     bool realismEnhancements_ { true };
+    PhysicalRealismConfig physicalRealism_ {};
 };
 
 } // namespace aculyre

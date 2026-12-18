@@ -2,7 +2,8 @@
 //
 //   RenderAculyreDemo <preset 0-2> <input.mid> <output.wav>
 //       [--dry] [--room 0-1] [--no-sympathy] [--piezo 0-1] [--tail seconds] [--rate hz]
-//   RenderAculyreDemo --report <preset>
+//       [--levers] [--variant A|B|C|D|E|F] [--match-rms-of ref.wav]
+//   RenderAculyreDemo --report <preset> [--variant A|B|C|D|E|F]
 //
 // Note on/off and CC64 (sustain) drive the Performer, the shipping signal
 // path with its output stage, at their sample; everything else in the file
@@ -167,9 +168,74 @@ void writeWav24(const std::string& path, const std::vector<float>& left,
         }
 }
 
-int report(int preset)
+double readWav24RmsPower(const std::string& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("cannot open reference WAV " + path);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0
+        || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+        throw std::runtime_error("not a RIFF WAVE file: " + path);
+    std::size_t pos = 12;
+    while (pos + 8 <= bytes.size())
+    {
+        const std::uint32_t chunkSize = static_cast<std::uint32_t>(bytes[pos + 4])
+            | (static_cast<std::uint32_t>(bytes[pos + 5]) << 8)
+            | (static_cast<std::uint32_t>(bytes[pos + 6]) << 16)
+            | (static_cast<std::uint32_t>(bytes[pos + 7]) << 24);
+        if (std::memcmp(bytes.data() + pos, "data", 4) == 0)
+        {
+            const std::size_t start = pos + 8;
+            const std::size_t end = std::min(bytes.size(), start + static_cast<std::size_t>(chunkSize));
+            const std::size_t frames = (end - start) / 6;
+            if (frames == 0)
+                throw std::runtime_error("empty data chunk in " + path);
+            double sum = 0.0;
+            for (std::size_t i = 0; i < frames; ++i)
+            {
+                const std::size_t base = start + i * 6;
+                auto decode24 = [&](std::size_t off) -> double
+                {
+                    std::int32_t v = static_cast<std::int32_t>(bytes[off])
+                        | (static_cast<std::int32_t>(bytes[off + 1]) << 8)
+                        | (static_cast<std::int32_t>(bytes[off + 2]) << 16);
+                    if (v & 0x800000)
+                        v |= ~0xffffff;
+                    return static_cast<double>(v) / 8388607.0;
+                };
+                const double l = decode24(base);
+                const double r = decode24(base + 3);
+                sum += 0.5 * (l * l + r * r);
+            }
+            return sum / static_cast<double>(frames);
+        }
+        pos += 8 + static_cast<std::size_t>(chunkSize) + (chunkSize & 1u);
+    }
+    throw std::runtime_error("no data chunk in " + path);
+}
+
+aculyre::PhysicalRealismConfig parseVariant(const std::string& variant)
+{
+    if (variant == "A")
+        return aculyre::PhysicalRealismConfig::baseline();
+    if (variant == "B")
+        return aculyre::PhysicalRealismConfig::allEnabled();
+    if (variant == "C")
+        return { true, false, false, false };
+    if (variant == "D")
+        return { false, true, false, false };
+    if (variant == "E")
+        return { false, false, true, false };
+    if (variant == "F")
+        return { false, false, false, true };
+    throw std::runtime_error("unknown --variant (expected A..F): " + variant);
+}
+
+int report(int preset, const aculyre::PhysicalRealismConfig& config)
 {
     aculyre::AculyreEngine engine;
+    engine.setPhysicalRealism(config);
     engine.prepare(48000.0);
     engine.setInstrument(*aculyre::presets[static_cast<std::size_t>(preset)]);
     std::printf("%s\n", aculyre::presets[static_cast<std::size_t>(preset)]->name);
@@ -200,17 +266,25 @@ int main(int argc, char** argv)
     try
     {
         if (argc >= 3 && std::string(argv[1]) == "--report")
-            return report(std::clamp(std::atoi(argv[2]), 0, 2));
+        {
+            aculyre::PhysicalRealismConfig cfg = aculyre::PhysicalRealismConfig::allEnabled();
+            if (argc >= 5 && std::string(argv[3]) == "--variant")
+                cfg = parseVariant(argv[4]);
+            return report(std::clamp(std::atoi(argv[2]), 0, 2), cfg);
+        }
         if (argc < 4)
         {
             std::cerr << "usage: RenderAculyreDemo <preset 0-2> <input.mid> <output.wav> "
-                         "[--dry] [--room 0-1] [--no-sympathy] [--piezo 0-1] [--tail seconds] [--rate hz]\n";
+                         "[--dry] [--room 0-1] [--no-sympathy] [--piezo 0-1] [--tail seconds] [--rate hz] "
+                         "[--levers] [--variant A|B|C|D|E|F] [--match-rms-of ref.wav]\n";
             return 2;
         }
         const int preset = std::clamp(std::atoi(argv[1]), 0, 2);
         const std::string input = argv[2];
         const std::string output = argv[3];
-        bool dry = false, sympathy = true;
+        bool dry = false, sympathy = true, levers = false, hasVariant = false;
+        aculyre::PhysicalRealismConfig variantConfig = aculyre::PhysicalRealismConfig::allEnabled();
+        std::string matchRmsPath;
         double tail = 2.5, piezo = 0.0, room = -1.0;
         int rate = 48000;
         for (int i = 4; i < argc; ++i)
@@ -219,11 +293,20 @@ int main(int argc, char** argv)
             if (option == "--dry") dry = true;
             else if (option == "--room" && i + 1 < argc) room = std::atof(argv[++i]);
             else if (option == "--no-sympathy") sympathy = false;
+            else if (option == "--levers") levers = true;
+            else if (option == "--variant" && i + 1 < argc)
+            {
+                variantConfig = parseVariant(argv[++i]);
+                hasVariant = true;
+            }
+            else if (option == "--match-rms-of" && i + 1 < argc) matchRmsPath = argv[++i];
             else if (option == "--piezo" && i + 1 < argc) piezo = std::atof(argv[++i]);
             else if (option == "--tail" && i + 1 < argc) tail = std::atof(argv[++i]);
             else if (option == "--rate" && i + 1 < argc) rate = std::atoi(argv[++i]);
         }
         auto performer = std::make_unique<aculyre::Performer>();
+        if (hasVariant)
+            performer->setPhysicalRealism(variantConfig);
         performer->prepare(rate);
         performer->setInstrument(preset);
         aculyre::PlayingControls controls = aculyre::Performer::defaultControls(preset);
@@ -233,6 +316,8 @@ int main(int argc, char** argv)
             controls.room = 0.0;
         if (!sympathy)
             controls.sympathy = 0.0;
+        if (levers)
+            controls.levers = true;
         controls.piezo = piezo;
         performer->setControls(controls);
         const auto latency = static_cast<std::size_t>(performer->latency());
@@ -257,6 +342,22 @@ int main(int argc, char** argv)
                     performer->noteOff(e.data1);
                 else if (kind == 0xb0 && e.data1 == 64)
                     performer->setSustain(e.data2 >= 64);
+                else if (kind == 0xc0)
+                {
+                    const int nextPreset = std::clamp<int>(e.data1, 0, 2);
+                    performer->setInstrument(nextPreset);
+                    aculyre::PlayingControls nextControls = aculyre::Performer::defaultControls(nextPreset);
+                    if (room >= 0.0)
+                        nextControls.room = room;
+                    if (dry)
+                        nextControls.room = 0.0;
+                    if (!sympathy)
+                        nextControls.sympathy = 0.0;
+                    if (levers)
+                        nextControls.levers = true;
+                    nextControls.piezo = piezo;
+                    performer->setControls(nextControls);
+                }
             }
             std::size_t blockEnd = std::min(total, position + blockSize);
             if (next < events.size())
@@ -270,21 +371,39 @@ int main(int argc, char** argv)
         right.erase(right.begin(), right.begin() + static_cast<std::ptrdiff_t>(latency));
         // Reason's VU meter: the RMS over 300 ms, 0 VU at -12 dBFS.
         const std::size_t frames = left.size(), window = static_cast<std::size_t>(0.3 * rate);
+        double rawSum = 0.0;
+        for (std::size_t i = 0; i < frames; ++i)
+            rawSum += 0.5 * (static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i]);
+        const double rawPower = frames > 0 ? rawSum / static_cast<double>(frames) : 0.0;
+        double appliedTrimDb = 0.0;
+        if (!matchRmsPath.empty() && rawPower > 1.0e-20)
+        {
+            const double refPower = readWav24RmsPower(matchRmsPath);
+            const double scale = std::sqrt(refPower / rawPower);
+            appliedTrimDb = 20.0 * std::log10(scale);
+            for (std::size_t i = 0; i < frames; ++i)
+            {
+                left[i] = static_cast<float>(left[i] * scale);
+                right[i] = static_cast<float>(right[i] * scale);
+            }
+        }
         double peak = 0.0, sum = 0.0, windowSum = 0.0, loudest = 0.0;
         for (std::size_t i = 0; i < frames; ++i)
         {
             peak = std::max(peak, static_cast<double>(std::max(std::abs(left[i]), std::abs(right[i]))));
-            const double power = 0.5 * (left[i] * left[i] + right[i] * right[i]);
+            const double power = 0.5 * (static_cast<double>(left[i]) * left[i] + static_cast<double>(right[i]) * right[i]);
             sum += power;
             windowSum += power;
             if (i >= window)
-                windowSum -= 0.5 * (left[i - window] * left[i - window] + right[i - window] * right[i - window]);
+                windowSum -= 0.5 * (static_cast<double>(left[i - window]) * left[i - window]
+                                  + static_cast<double>(right[i - window]) * right[i - window]);
             loudest = std::max(loudest, windowSum / static_cast<double>(window));
         }
         writeWav24(output, left, right, rate);
-        std::printf("%s: %.2f s, peak %.2f dBFS, rms %.2f dBFS, VU max %+.1f\n", output.c_str(),
-                    static_cast<double>(frames) / rate, 20.0 * std::log10(peak + 1e-12),
+        std::printf("%s: %.2f s, peak %.2f dBFS, rms %.4f dBFS (raw %.4f dBFS, trim %+.4f dB), VU max %+.1f\n",
+                    output.c_str(), static_cast<double>(frames) / rate, 20.0 * std::log10(peak + 1e-12),
                     10.0 * std::log10(sum / static_cast<double>(frames) + 1e-24),
+                    10.0 * std::log10(rawPower + 1e-24), appliedTrimDb,
                     10.0 * std::log10(loudest + 1e-24) + 12.0);
         return 0;
     }

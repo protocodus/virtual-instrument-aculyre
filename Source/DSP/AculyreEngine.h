@@ -241,6 +241,7 @@ public:
     // sustain holds it; overlapping presses release only on their last Off.
     void noteOff(int midiNote) noexcept;
     void setSustain(bool down) noexcept;
+    void setDamp(bool down) noexcept;
     void setControls(const PlayingControls& controls) noexcept;
     [[nodiscard]] const PlayingControls& controls() const noexcept { return controls_; }
     // Ablation for listening: the hard pluck's pitch glide.

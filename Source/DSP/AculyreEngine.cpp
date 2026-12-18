@@ -1350,6 +1350,7 @@ struct AculyreEngine::State
     bool fusedProcess { false };
     bool modalPastStale { true };
     bool sustain { false };
+    bool damp { false };
     bool stringsActive { false };
     int quietSamples { 0 };
     int controlCountdown { 0 };
@@ -2882,6 +2883,7 @@ void AculyreEngine::reset() noexcept
     s.piezoHeldCount = 0;
     s.room.Reset();
     s.sustain = false;
+    s.damp = false;
     s.idle = true;
     s.quietSamples = 0;
     s.stringsActive = false;
@@ -3004,6 +3006,11 @@ void AculyreEngine::updateDamping(int string) noexcept
     }
     const double normalFrequency = sampleRate_ / voice.normal.currentPeriod;
     const double parallelFrequency = sampleRate_ / voice.parallel.currentPeriod;
+    if (s.damp)
+    {
+        rate = std::max(rate, 40.0);
+        hand = std::max(hand, 0.25 * handRate(0.0));
+    }
     voice.normal.setDampingRate(rate, normalFrequency, sampleRate_);
     voice.parallel.setDampingRate(rate, parallelFrequency, sampleRate_);
     voice.normal.setHand(voice.handPoint, hand, normalFrequency, sampleRate_);
@@ -3397,7 +3404,9 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
     }
     else
         voice.keyPresses = 1;
-    voice.keyDown = true;
+    voice.keyDown = !s.damp;
+    if (s.damp)
+        voice.keyPresses = 0;
     voice.sustained = false;
     voice.plucked = true;
     voice.ownerNote = midiNote;
@@ -3580,6 +3589,28 @@ void AculyreEngine::setSustain(bool down) noexcept
             voice.sustained = false;
             updateDamping(index);
         }
+    }
+}
+
+void AculyreEngine::setDamp(bool down) noexcept
+{
+    State& s = *state_;
+    if (s.damp == down)
+        return;
+    s.damp = down;
+    for (int index = 0; index < stringCount_; ++index)
+    {
+        State::StringVoice& voice = s.strings[static_cast<std::size_t>(index)];
+        if (down)
+        {
+            voice.keyPresses = 0;
+            voice.keyDown = false;
+            voice.sustained = false;
+        }
+        if (!s.idle)
+            updateDamping(index);
+        else
+            voice.dampingDirty = true;
     }
 }
 

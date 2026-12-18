@@ -36,6 +36,10 @@ void Performer::prepare(double sampleRate, int oversampling)
     sampleRate = protocodus::dsp::math::IsFinite(sampleRate) && sampleRate >= 22050.0 && sampleRate <= maxEngineRate
         ? sampleRate : 48000.0;
     sustain_ = false;
+    panelSustain_ = false;
+    keyswitchSustain_ = false;
+    panelDamp_ = false;
+    keyswitchDamp_ = false;
     keys_ = {};
     factor_ = 1;
     while (factor_ * 2 <= std::min(oversampling, maxOversampling) && sampleRate * factor_ * 2 <= maxEngineRate)
@@ -72,6 +76,10 @@ void Performer::endFades() noexcept
 void Performer::reset() noexcept
 {
     sustain_ = false;
+    panelSustain_ = false;
+    keyswitchSustain_ = false;
+    panelDamp_ = false;
+    keyswitchDamp_ = false;
     keys_ = {};
     for (auto& engine : engines_)
         engine->reset();
@@ -121,6 +129,18 @@ void Performer::setPhysicalRealism(const PhysicalRealismConfig& config)
 
 void Performer::noteOn(int midiNote, float velocity) noexcept
 {
+    if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()) || !(velocity > 0.0f))
+        return;
+    if (midiNote == keyswitchSustain)
+    {
+        setKeyswitchSustain(!keyswitchSustain_);
+        return;
+    }
+    if (midiNote == keyswitchDamp)
+    {
+        setKeyswitchDamp(true);
+        return;
+    }
     const auto instrument = static_cast<std::size_t>(active_);
     const auto result = engines_[instrument]->tryNoteOn(midiNote, velocity);
     if (result == AculyreEngine::PressResult::ignored)
@@ -145,6 +165,13 @@ void Performer::noteOff(int midiNote) noexcept
 {
     if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()))
         return;
+    if (midiNote == keyswitchSustain)
+        return;
+    if (midiNote == keyswitchDamp)
+    {
+        setKeyswitchDamp(false);
+        return;
+    }
     auto& key = keys_[static_cast<std::size_t>(midiNote)];
     if (key.retired > 0)
         --key.retired;
@@ -168,9 +195,34 @@ void Performer::releaseOldest(int midiNote) noexcept
 
 void Performer::setSustain(bool down) noexcept
 {
-    sustain_ = down;
+    panelSustain_ = down;
+    sustain_ = isSustainActive();
     for (auto& engine : engines_)
-        engine->setSustain(down);
+        engine->setSustain(sustain_);
+}
+
+void Performer::setKeyswitchSustain(bool down) noexcept
+{
+    keyswitchSustain_ = down;
+    sustain_ = isSustainActive();
+    for (auto& engine : engines_)
+        engine->setSustain(sustain_);
+}
+
+void Performer::setDamp(bool down) noexcept
+{
+    panelDamp_ = down;
+    const bool active = isDampActive();
+    for (auto& engine : engines_)
+        engine->setDamp(active);
+}
+
+void Performer::setKeyswitchDamp(bool down) noexcept
+{
+    keyswitchDamp_ = down;
+    const bool active = isDampActive();
+    for (auto& engine : engines_)
+        engine->setDamp(active);
 }
 
 void Performer::process(float* left, float* right, int numSamples) noexcept
@@ -302,8 +354,10 @@ void Performer::render(float* left, float* right, int numSamples) noexcept
                 key.stalePrefix[index] = key.size;
             // The fade clears this instrument's voices while the player can
             // still be holding the pedal across the instrument change.
-            if (sustain_)
+            if (isSustainActive())
                 engines_[index]->setSustain(true);
+            if (isDampActive())
+                engines_[index]->setDamp(true);
         }
     };
     if (level_[active] < fadeLength_)

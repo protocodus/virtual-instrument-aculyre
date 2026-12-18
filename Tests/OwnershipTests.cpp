@@ -185,6 +185,47 @@ int main()
     check(held(string), "the held sustain pedal survives a completed instrument fade");
     performer->setSustain(false);
     check(!held(string), "pedal-up releases the newly selected instrument");
+
+    // Universal G-1 (19) sustain toggle and G#-1 (20) momentary damp choke.
+    performer->reset();
+    const auto renderRms = [&](int blocks)
+    {
+        double sum = 0.0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            performer->process(left.data(), right.data(), 64);
+            for (int i = 0; i < 64; ++i)
+                sum += static_cast<double>(left[static_cast<std::size_t>(i)]) * left[static_cast<std::size_t>(i)]
+                     + static_cast<double>(right[static_cast<std::size_t>(i)]) * right[static_cast<std::size_t>(i)];
+        }
+        return std::sqrt(sum / (2.0 * blocks * 64.0));
+    };
+    performer->noteOn(aculyre::Performer::keyswitchSustain, 0.8f);
+    performer->noteOff(aculyre::Performer::keyswitchSustain);
+    performer->noteOn(aculyre::Performer::keyswitchDamp, 0.8f);
+    performer->noteOff(aculyre::Performer::keyswitchDamp);
+    check(renderRms(16) == 0.0, "G-1/G#-1 produce exact zero on a silent lyre");
+    check(performer->isSustainActive() && !performer->isDampActive(), "G-1 latched sustain independently");
+
+    performer->noteOn(60, 0.8f);
+    performer->noteOn(64, 0.8f);
+    performer->noteOn(67, 0.8f);
+    performer->noteOff(60);
+    performer->noteOff(64);
+    performer->noteOff(67);
+    const double sustainedRms = renderRms(120);
+    check(sustainedRms > 1.0e-3, "sustained lyre chord rings");
+
+    performer->noteOn(aculyre::Performer::keyswitchDamp, 0.8f);
+    renderRms(120);
+    const double dampedRms = renderRms(40);
+    check(performer->isDampActive() && dampedRms < sustainedRms * 0.05, "G#-1 damped sustained lyre strings");
+
+    performer->noteOff(aculyre::Performer::keyswitchDamp);
+    performer->noteOn(60, 0.8f);
+    const double openAfter = renderRms(120);
+    check(!performer->isDampActive() && openAfter > sustainedRms * 0.25, "releasing G#-1 lifted the hand on lyre");
+
     performer->process(left.data(), right.data(), 0);
     return failures ? 1 : 0;
 }

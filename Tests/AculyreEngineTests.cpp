@@ -263,10 +263,11 @@ int main()
         // fall 80 to 93 dB under its fundamental within this window, so the
         // scan there measures the noise, not the string.
         const auto report = engine.stringReport(engine.stringForNote(55));
-        const auto audio = renderNote(spec, report.midiNote, 1.6, 64, false, false);
+        const auto audio = renderNote(spec, report.midiNote, 0.6, 64, false, false);
         // Against the sounding fundamental: a hard pluck's tension glide
-        // raises every partial alike.
-        const double fundamental = peakNear(audio, 4800, 72000, report.frequency).frequency;
+        // raises every partial alike. Scan 0.05..0.55 s while high partials
+        // (up to n = 24 at 4.94 kHz) remain well above the float32 floor.
+        const double fundamental = peakNear(audio, 2400, 24000, report.frequency).frequency;
         double worst = 0.0;
         int last = 1;
         for (int n = 2;; ++n)
@@ -276,7 +277,7 @@ int main()
             if (law >= 5000.0)
                 break;
             last = n;
-            worst = std::max(worst, std::abs(1200.0 * std::log2(peakNear(audio, 4800, 72000, law).frequency / law)));
+            worst = std::max(worst, std::abs(1200.0 * std::log2(peakNear(audio, 2400, 24000, law).frequency / law)));
         }
         std::printf("steel G3 partials 2-%d: worst %.1f cents from the stiff-string law\n", last, worst);
         check(worst < 10.0, "the bass string's partials follow the stiff-string law");

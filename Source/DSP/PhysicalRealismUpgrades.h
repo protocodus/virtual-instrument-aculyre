@@ -941,10 +941,12 @@ public:
         const double proxR = proximity_[1].Process(directR);
 
         // 3. Schoeps CMC 6 MK 4 studio cardioid capsules (direct on-splay + room around).
+        // Preserve constructive low-mid polarity with AculyreEngine's "Normal" piezo blend
+        // while leaving the pure piezo path (piezo = 1.0) bit-identical to baseline.
         const double aroundL = math::FlushTiny(safeSend * safeWL * axisGain_, 1.0e-30);
         const double aroundR = math::FlushTiny(safeSend * safeWR * axisGain_, 1.0e-30);
-        outLeftPa = capsules_[0].Process(proxL, aroundL) * invAxisGain_;
-        outRightPa = capsules_[1].Process(proxR, aroundR) * invAxisGain_;
+        outLeftPa = -capsules_[0].Process(proxL, aroundL) * invAxisGain_;
+        outRightPa = -capsules_[1].Process(proxR, aroundR) * invAxisGain_;
 
         lastPeak_ = math::Max(math::Max(math::Abs(outLeftPa), math::Abs(outRightPa)),
                               math::Max(math::Abs(directL), math::Abs(directR)));

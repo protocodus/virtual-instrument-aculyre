@@ -1188,6 +1188,17 @@ Rack-like build and 6.6-6.7% natively on that development machine
 
 ## Known gaps
 
+- The four physical-realism mechanisms that followed 1.0.0 (C to F, see
+  1.0.1) are on by default but have not been chosen by ear, and How it
+  works still describes 1.0.0 where they change it: with D the lyre harps'
+  box is 24.5 x 39.6 cm with a 3.2 mm top, a 7 cm hole and a 148 Hz air mode
+  (not 20 x 30 cm, 3 mm, 6 cm and 205 Hz), and with F the microphones are
+  studio cardioids. `PhysicalRealismConfig::baseline()` plays 1.0.0
+  bit for bit. They also cost CPU, D's body most (466 modes against 1.0.0's
+  289): on the development machine (2026-12-19) the stress phrases' worst
+  block is 11.0-11.5% on the lyre harps, over the 10% ceiling that
+  `Aculyre.CpuBudget` warns at, and the steel demo renders about 25% slower
+  than with `baseline()`.
 - No body is measured: every soundbox is a plate-and-air model with assumed
   dimensions, so where its modes fall against the strings is a guess, and that
   sets which notes are loud, which are dead and how fast they decay. The

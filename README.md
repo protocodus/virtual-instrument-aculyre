@@ -72,7 +72,16 @@ reference recording below, dry.
   still add or cancel by up to 0.7 in correlation. The microphones or the
   piezo alone are unchanged. C's slip pulse for the nail and the plectrum
   had been 3.0 and 7.7 dB weaker under 2x and 4x oversampling than at 1x;
-  it is now the same at every rate (48 kHz unchanged).
+  it is now the same at every rate (48 kHz unchanged), and so is C's tie-bar
+  pull, which had risen 6 dB under 2x and 12 dB under 4x oversampling. E's
+  lever pin now only takes energy from the string, sends the body no more
+  than the string lost, and stays clear of every pluck at velocity 0.83 or
+  below, as designed (it had taken 0.4 dB at 0.60 and 1.3 dB at 0.75 and
+  added up to 3.8 dB of 3-10 kHz on hard lever chords); at velocity 1 it
+  now trims a C#4 by 0.014 dB, and five lever notes' touch gains, evened
+  against the old pin, are evened again. A Note On at velocity 0 is now
+  that key's Note Off (the G#-1 Damp key included), and a held Damp key
+  stays held when the realism set changes.
 - **1.0.0** (2026-12-18) — First 1.0.0 release, pinning `External/ProtocodusDSP`
   at `v0.105.0` (`58bc6e2`) and folding in the `0.13.25` candidate:
   `ParaunitaryScatter` default-on room diffusion and `PlayerLoadedQ` body

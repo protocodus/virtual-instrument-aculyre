@@ -1205,9 +1205,10 @@ Rack-like build and 6.6-6.7% natively on that development machine
   studio cardioids. `PhysicalRealismConfig::baseline()` plays 1.0.0
   bit for bit. They also cost CPU, D's body most (466 modes against 1.0.0's
   289): on the development machine (2026-12-19) the stress phrases' worst
-  block is 11.0-11.5% on the lyre harps, over the 10% ceiling that
-  `Aculyre.CpuBudget` warns at, and the steel demo renders about 25% slower
-  than with `baseline()`.
+  block is 10.4-10.9% on the lyre harps after that day's CPU round
+  (11.0-11.5% before), over the 10% ceiling that `Aculyre.CpuBudget` warns
+  at, and the steel demo renders about 25% slower than with `baseline()`
+  ([measurements](Docs/benchmarks/cpu-2026-12-19.md)).
 - No body is measured: every soundbox is a plate-and-air model with assumed
   dimensions, so where its modes fall against the strings is a guess, and that
   sets which notes are loud, which are dead and how fast they decay. The

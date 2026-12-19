@@ -818,9 +818,11 @@ public:
     // [estimate] Quarter-width lateral acoustic centroid (+-0.25 * topWidth) for
     // ipsilateral/contralateral rigid-sphere near-field diffraction incidence.
     static constexpr double kBoutCentroidFraction = 0.25;
-    // [estimate] Geometric-mean fundamental pivot frequency (280 Hz, spanning
-    // 123-784 Hz across the lyres) at which direct-path capture sensitivity is
-    // referenced to unity so VU calibration holds without touching outputGain.
+    // [estimate] Pivot frequency, 210 Hz, at which direct-path capture
+    // sensitivity is referenced to unity so VU calibration holds without
+    // touching outputGain. An authored value in the lyres' low strings (G3 is
+    // 196 Hz, G#3 208 Hz); it is not the geometric mean of their 123-784 Hz
+    // fundamentals (310 Hz), which an earlier comment gave as 280 Hz.
     static constexpr double kLevelPivotHz = 210.0;
 
     void prepare(double sampleRate, double micDistanceMetres, double micSpacingMetres,
@@ -847,7 +849,7 @@ public:
         nfMidCue_ = nearField_.Design(rCapsule, thetaFront, 1.0);
         nfSideCue_ = nearField_.Design(rCapsule, thetaIpsi, 1.0);
         const auto contraCue = nearField_.Design(rContra, thetaContra, 1.0);
-        // Normalize direct-path sensitivity at kLevelPivotHz (280 Hz) across both
+        // Normalize direct-path sensitivity at kLevelPivotHz (210 Hz) across both
         // NearField diffraction and Zadvitskiy cardioid proximity so VU calibration
         // holds while preserving low-frequency proximity warmth, high-frequency
         // capsule presence, and near-field ILD stereo expansion.

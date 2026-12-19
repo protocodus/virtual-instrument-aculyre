@@ -310,6 +310,15 @@ int main()
                                                        / (metA.sideChannelPower / std::max(metA.midChannelPower, 1e-30)));
         std::printf("Mechanism F (stereo mics): low/mid proximity = %+.2f dB, side/mid near-field ILD = %+.2f dB\n",
                     lowToMidLiftDb, sideToMidLiftDb);
+        // Why 0.3 dB: a floor on the direction of F's low/mid tilt, set with the
+        // mechanism (60914b2), not a fitted value. On a flat spectrum the
+        // proximity shelf alone (0.51 m against 1.2 m, cardioid at 25 deg,
+        // unity at kLevelPivotHz) lifts 60-220 Hz against 500-1500 Hz by
+        // +0.78 dB, the capsule's 27 Hz high-pass takes about 1.0 dB of that
+        // back (-0.23 dB together), and this chord's weighting (its 131 and
+        // 196 Hz fundamentals sit just under the 210 Hz pivot) with the
+        // near-field cue bring it to the measured +0.31 dB (2026-12-19). The margin is small because the
+        // effect is: the check asks that the shelf lifts the lows at all.
         check(mLA != mLF && lowToMidLiftDb > 0.3 && sideToMidLiftDb > 0.2,
               "Mechanism F adds physical cardioid proximity warmth and near-field stereo ILD");
 

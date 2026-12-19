@@ -1,10 +1,12 @@
 #include "AculyreEngine.h"
 #include "AculyrePerformer.h"
 #include "AculyrePresets.h"
+#include "PhysicalRealismUpgrades.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -343,6 +345,59 @@ int main()
                                 preset, note, correlation);
                 check(correlation > 0.9, "Mechanism F keeps the microphones' polarity (piezo blend sense unchanged)");
             }
+    }
+
+    // 4b. Mechanism C's slip pulse is designed on the 48 kHz reference grid
+    //     (its energy fit runs there at every rate), so what it adds to a
+    //     string must not depend on the engine's rate: 2x and 4x oversampling
+    //     change how finely it is sampled, not how loud it is. Steel C4,
+    //     velocity 0.92, the nominal 0.27 pluck: harmonics 1-30 of the added
+    //     velocity wave, per technique, against 48 kHz. The nail's and the
+    //     plectrum's narrow edges had their width floored on each rate's own
+    //     grid, which left them 3.0 and 7.7 dB weaker at 96 and 192 kHz.
+    {
+        constexpr double pi = 3.14159265358979323846;
+        const double f0 = 261.6, length = 0.396, amplitude = 1.0e-3, position = 0.27;
+        const double waveSpeed = 2.0 * length * f0;
+        static std::array<double, 8192> wave {};
+        std::array<float, 256> dispScratch {}, velScratch {};
+        const auto harmonics = [&](aculyre::Technique technique, double fs)
+        {
+            const double period = fs / f0;
+            const int count = static_cast<int>(std::ceil(period));
+            wave.fill(0.0);
+            const double tau = aculyre::detail::computeTipSlipTauSamples(
+                technique, 0.02e-3 * fs, fs, waveSpeed, amplitude, position * length, length);
+            aculyre::detail::addChadefauxVelocityPulse(wave, count, period, 48000.0 / f0, fs, technique, 0.92,
+                                                       position, length, amplitude, tau, 2.0e-4,
+                                                       dispScratch, velScratch);
+            std::array<double, 30> level {};
+            for (int n = 1; n <= 30; ++n)
+            {
+                std::complex<double> sum {};
+                for (int i = 0; i < count; ++i)
+                    sum += wave[static_cast<std::size_t>(i)]
+                         * std::exp(std::complex<double>(0.0, -2.0 * pi * n * i / period));
+                level[static_cast<std::size_t>(n - 1)] = 20.0 * std::log10(std::abs(sum) / fs + 1e-30);
+            }
+            return level;
+        };
+        for (aculyre::Technique technique : { aculyre::Technique::Finger, aculyre::Technique::Nail,
+                                              aculyre::Technique::Plectrum })
+        {
+            const auto reference = harmonics(technique, 48000.0);
+            for (double fs : { 44100.0, 96000.0, 192000.0 })
+            {
+                const auto level = harmonics(technique, fs);
+                double worst = 0.0;
+                for (std::size_t n = 0; n < level.size(); ++n)
+                    worst = std::max(worst, std::abs(level[n] - reference[n]));
+                if (!(worst < 0.5))
+                    std::printf("Mechanism C pulse, technique %d at %.0f Hz: worst harmonic %.2f dB from 48 kHz\n",
+                                static_cast<int>(technique), fs, worst);
+                check(worst < 0.5, "Mechanism C's slip pulse adds the same harmonics at every engine rate");
+            }
+        }
     }
 
     // 5. Combined B + Lifecycle & Adversarial Input Safety (NaN/Inf, Set before Prepare,

@@ -70,7 +70,9 @@ reference recording below, dry.
   box leaves that phrase's piezo and microphones nearly uncorrelated
   (+0.03), so the blend reads 3.0 dB under them either way, but single notes
   still add or cancel by up to 0.7 in correlation. The microphones or the
-  piezo alone are unchanged.
+  piezo alone are unchanged. C's slip pulse for the nail and the plectrum
+  had been 3.0 and 7.7 dB weaker under 2x and 4x oversampling than at 1x;
+  it is now the same at every rate (48 kHz unchanged).
 - **1.0.0** (2026-12-18) — First 1.0.0 release, pinning `External/ProtocodusDSP`
   at `v0.105.0` (`58bc6e2`) and folding in the `0.13.25` candidate:
   `ParaunitaryScatter` default-on room diffusion and `PlayerLoadedQ` body

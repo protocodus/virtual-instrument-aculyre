@@ -166,9 +166,15 @@ inline void addChadefauxVelocityPulse(std::array<double, WaveCapacity>& wave,
         return;
 
     // Spatial aperture as fraction of the round-trip length 2*L, floored so extreme
-    // short loops keep >= 0.45 samples of smoothing and cannot alias.
+    // short loops keep >= 0.45 samples of smoothing and cannot alias. The floor
+    // counts samples of the 48 kHz reference grid the energy fit below runs on,
+    // at every rate (0.45 * fs / 48 kHz of the engine's own): floored on each
+    // rate's own grid, the nail's and the plectrum's narrow edges widened only
+    // at 44.1 and 48 kHz, and the fit left their pulse 3.0 and 7.7 dB weaker at
+    // 96 and 192 kHz than at 48 kHz (Aculyre.PhysicalRealismUpgrades). At 48 kHz
+    // this is the same floor as before.
     const double physicalAperture = contactWidth / (2.0 * lengthMetres);
-    const double minGridAperture = 0.45 / period;
+    const double minGridAperture = 0.45 * (sampleRate / 48000.0) / period;
     const float aperture = static_cast<float>(math::Clamp(math::Max(physicalAperture, minGridAperture), 2.0e-4, 0.08));
 
     PickRelease profile(static_cast<float>(position), aperture, 1);

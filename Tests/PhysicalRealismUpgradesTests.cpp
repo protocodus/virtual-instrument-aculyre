@@ -60,6 +60,34 @@ double bandPowerGoertzel(const std::vector<float>& left, const std::vector<float
     return sumPower / static_cast<double>(bins);
 }
 
+// The whole band's energy, every DFT bin of the window from fLow to fHigh:
+// the tie bar's longitudinal modes are lines a few hertz wide, which a few
+// dozen log-spaced probes either hit or miss.
+double bandEnergyDense(const std::vector<float>& left, const std::vector<float>& right,
+                       int frames, double sampleRate, double fLow, double fHigh)
+{
+    constexpr double pi = 3.14159265358979323846;
+    const double seconds = frames / sampleRate;
+    double sum = 0.0;
+    for (int k = static_cast<int>(std::ceil(fLow * seconds)); k <= static_cast<int>(fHigh * seconds); ++k)
+    {
+        const double omega = 2.0 * pi * k / frames;
+        const double coeff = 2.0 * std::cos(omega);
+        double s1 = 0.0, s2 = 0.0;
+        for (int i = 0; i < frames; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * pi * i / frames);
+            const double x = 0.5 * (static_cast<double>(left[static_cast<std::size_t>(i)])
+                                  + static_cast<double>(right[static_cast<std::size_t>(i)])) * w;
+            const double s0 = x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        sum += (s1 * s1 + s2 * s2 - coeff * s1 * s2) / (static_cast<double>(frames) * frames);
+    }
+    return sum;
+}
+
 BandMetrics analyzeStereo(const std::vector<float>& left, const std::vector<float>& right,
                           double sampleRate, int analysisFrames)
 {
@@ -173,6 +201,27 @@ int main()
             for (int i = 16800; i < 24000; ++i)
                 late += 0.5 * (double(lC[i]) * lC[i] + double(rC[i]) * rC[i]);
             check(late < 0.25 * early, "Mechanism C decays passively without late blowup");
+
+            // The same lift at every rate: the tie bar's pull is a force, and
+            // the string's stretch does not depend on how finely it is
+            // sampled. At 192 kHz the finger's and the nail's had stood 1.3 dB
+            // over 48 kHz's (2026-12-19), the stretch counted once more per
+            // decimation step of its ring.
+            double lift48 = 0.0;
+            for (const double rate : { 48000.0, 96000.0, 192000.0 })
+            {
+                const int frames = static_cast<int>(0.25 * rate);
+                const auto [lAr, rAr] = renderEngineChord(aculyre::lyreHarpSteel, cfgA, chord, 0.92f, controls, frames, rate);
+                const auto [lCr, rCr] = renderEngineChord(aculyre::lyreHarpSteel, cfgC, chord, 0.92f, controls, frames, rate);
+                const double lift = 10.0 * std::log10(bandEnergyDense(lCr, rCr, frames, rate, 5000.0, 10000.0)
+                                                      / bandEnergyDense(lAr, rAr, frames, rate, 5000.0, 10000.0));
+                std::printf("Mechanism C (tech=%d) at %.0f Hz: 5-10 kHz lift = %+.2f dB\n",
+                            static_cast<int>(tech), rate, lift);
+                if (rate == 48000.0)
+                    lift48 = lift;
+                else
+                    check(std::abs(lift - lift48) <= 1.0, "Mechanism C lifts 5-10 kHz alike at 96 and 192 kHz");
+            }
         }
     }
 

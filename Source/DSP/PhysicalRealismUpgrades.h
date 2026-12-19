@@ -501,9 +501,15 @@ struct StringAxialCoupler
                         const float s1 = stretch[1].SlopeIntegral<AxialReduction::Alternating>(
                             dispParallel, writeCursor, p1, rt, stride, validAge, tables[1]);
 
+                        // On the decimated ring a cell is 1/D as many samples
+                        // wide and its slope per sample D times as steep, so
+                        // s holds D times the full-rate integral and p, the
+                        // period in ring samples, 1/D of it: p * s is already
+                        // the full rate's. (A further factor D had stood here,
+                        // and the tie bar's pull rose 6 dB at 96 kHz and 12 dB
+                        // at 192 kHz, 2026-12-19; at 48 kHz D is 1.)
                         const double totalStretch = (static_cast<double>(p0) * static_cast<double>(s0)
                                                    + static_cast<double>(p1) * static_cast<double>(s1))
-                                                  * static_cast<double>(dispDecim)
                                                   * static_cast<double>(wave.stretchScale);
                         if (math::IsFinite(totalStretch))
                         {

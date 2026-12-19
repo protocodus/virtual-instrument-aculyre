@@ -131,7 +131,18 @@ void Performer::setPhysicalRealism(const PhysicalRealismConfig& config)
 
 void Performer::noteOn(int midiNote, float velocity) noexcept
 {
-    if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()) || !(velocity > 0.0f))
+    if (midiNote < 0 || midiNote >= static_cast<int>(keys_.size()))
+        return;
+    // MIDI's running status sends a key-up as a Note On at velocity 0: that
+    // key's Note Off, for the keyswitches and the played keys alike. Without
+    // it a held G#-1 damp latched. A negative or non-finite velocity is no
+    // key at all.
+    if (velocity == 0.0f)
+    {
+        noteOff(midiNote);
+        return;
+    }
+    if (!(velocity > 0.0f))
         return;
     if (midiNote == keyswitchSustain)
     {

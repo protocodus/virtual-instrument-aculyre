@@ -246,6 +246,23 @@ int main()
           "G#-1 held across a physical-realism toggle keeps the strings damped");
     performer->setPhysicalRealism(aculyre::PhysicalRealismConfig::allEnabled());
 
+    // Running-status hosts send a key-up as a Note On at velocity 0: it is
+    // that key's Note Off, for the G#-1 damp and for every played key.
+    performer->reset();
+    performer->noteOn(aculyre::Performer::keyswitchDamp, 0.8f);
+    performer->noteOn(aculyre::Performer::keyswitchDamp, 0.0f);
+    check(!performer->isDampActive(), "a velocity-0 Note On on G#-1 lifts the damp");
+    performer->noteOn(aculyre::Performer::keyswitchSustain, 0.8f);
+    performer->noteOn(aculyre::Performer::keyswitchSustain, 0.0f);
+    check(performer->isSustainActive(), "a velocity-0 Note On on G-1 is its key-up and leaves the latch");
+    performer->noteOn(aculyre::Performer::keyswitchSustain, 0.8f);
+    performer->noteOn(aculyre::Performer::keyswitchSustain, 0.0f);
+    check(!performer->isSustainActive(), "G-1 still toggles once per press under running status");
+    performer->noteOn(60, 0.7f);
+    check(held(string), "the key is held");
+    performer->noteOn(60, 0.0f);
+    check(!held(string), "a velocity-0 Note On releases the key it ends");
+
     performer->process(left.data(), right.data(), 0);
     return failures ? 1 : 0;
 }

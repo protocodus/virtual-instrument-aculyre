@@ -189,6 +189,23 @@ constexpr std::array<double, bendPoints> bendRatios {
     1.9152065613971474, 1.9430638823072117, 1.9713263972803752,
     2.0
 };
+
+// The segment of bendRatios that holds `ratio`, as upper_bound over its
+// interior finds it: k with bendRatios[k] <= ratio < bendRatios[k + 1], the
+// end segments open. A string's glide moves its ratio a little each control
+// step, so the segment it last held is checked first (`last`), and the
+// search runs only when the ratio has left it; the answer is the search's.
+inline std::size_t bendSegment(double ratio, std::size_t& last) noexcept
+{
+    constexpr std::size_t lastSegment = bendRatios.size() - 2;
+    const std::size_t k = last;
+    if (k <= lastSegment && (k == 0 || bendRatios[k] <= ratio) && (k == lastSegment || ratio < bendRatios[k + 1]))
+        return k;
+    last = static_cast<std::size_t>(
+        std::upper_bound(bendRatios.begin() + 1, bendRatios.end() - 1, ratio) - bendRatios.begin() - 1);
+    return last;
+}
+
 constexpr bool bendRatiosOnGrid() noexcept
 {
     for (std::size_t k = 0; k + 1 < bendRatios.size(); ++k)
@@ -1320,6 +1337,8 @@ struct AculyreEngine::State
         int midiNote { -1 };      // its own note, lever down
         int ownerNote { -1 };     // the note that last plucked it
         double handPoint { restingHandPoint };  // where the playing hand last plucked it
+        // The bendRatios segment its glide last read (bendSegment).
+        std::size_t bendSegment { 0 };
         std::int64_t lastOnset { 0 };
         float* squares { nullptr };
         PitchDesign* pitch { nullptr };
@@ -3784,8 +3803,7 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
                 }
                 else
                 {
-                    const auto k = static_cast<std::size_t>(
-                        std::upper_bound(bendRatios.begin() + 1, bendRatios.end() - 1, ratio) - bendRatios.begin() - 1);
+                    const std::size_t k = bendSegment(ratio, voice.bendSegment);
                     const double t = (ratio - bendRatios[k]) / (bendRatios[k + 1] - bendRatios[k]);
                     filters.setLineDelay(voice.normal, plane, voice.normal.lineDelayAt(ratio, k, t));
                     filters.setLineDelay(voice.parallel, plane + 1, voice.parallel.lineDelayAt(ratio, k, t));

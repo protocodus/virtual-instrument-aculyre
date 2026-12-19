@@ -53,6 +53,24 @@ reference recording below, dry.
 
 ## Version history
 
+- **1.0.1** (source candidate) — Carries what landed after 1.0.0 and was
+  not yet in this ledger: four physical-realism mechanisms, all on by
+  default and switchable for listening through `PhysicalRealismConfig`
+  (C, a slip pulse at the pluck's release and the strings' axial pull on the
+  tie bar; D, a 24.5 x 39.6 cm lyre-harp soundbox with a 148 Hz air mode, its
+  re-evened touch and piezo gains and a compliance law for soft finger
+  slips; E, a raised sharping lever's pin grazing the string on hard plucks;
+  F, a 17 cm pair of studio cardioids with proximity and near-field cues on
+  the microphone path), none of them yet chosen by ear; and the G-1 Sustain
+  latch and G#-1 momentary Damp keyswitches. Fixes F's microphones, which
+  had been wired inverted: with them the Normal piezo blend cancelled the
+  microphones in the low mids and Inverted added, the reverse of the
+  documented wiring (steel phrase at Piezo 50 % with F alone: 5.5 dB under
+  the microphones alone, now 2.4 dB, 1.0.0's 2.5 dB). With all four on, D's
+  box leaves that phrase's piezo and microphones nearly uncorrelated
+  (+0.03), so the blend reads 3.0 dB under them either way, but single notes
+  still add or cancel by up to 0.7 in correlation. The microphones or the
+  piezo alone are unchanged.
 - **1.0.0** (2026-12-18) — First 1.0.0 release, pinning `External/ProtocodusDSP`
   at `v0.105.0` (`58bc6e2`) and folding in the `0.13.25` candidate:
   `ParaunitaryScatter` default-on room diffusion and `PlayerLoadedQ` body

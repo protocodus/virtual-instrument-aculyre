@@ -310,6 +310,39 @@ int main()
                     lowToMidLiftDb, sideToMidLiftDb);
         check(mLA != mLF && lowToMidLiftDb > 0.3 && sideToMidLiftDb > 0.2,
               "Mechanism F adds physical cardioid proximity warmth and near-field stereo ILD");
+
+        // The capsules keep the microphones' polarity. PlayingControls::piezo
+        // and piezoInverted are wired against the free-field microphone path
+        // (README, How it works: a Normal blend adds in the low mids, Inverted
+        // cancels there), so a capsule that flipped the sign would swap the
+        // two. Each preset, one note in each register, room off: the studio
+        // capture and the plain pressure path must stay in phase (measured
+        // +0.99 or more on every note when in phase, -0.99 when inverted).
+        for (std::size_t preset = 0; preset < aculyre::presets.size(); ++preset)
+            for (int note : { 55, 67, 79 })
+            {
+                auto controls = aculyre::Performer::defaultControls(static_cast<int>(preset));
+                controls.piezo = 0.0;
+                controls.room = 0.0;
+                const auto [plainL, plainR] = renderEngineChord(*aculyre::presets[preset], cfgA, { note }, 0.8f,
+                                                                controls, 24000);
+                const auto [studioL, studioR] = renderEngineChord(*aculyre::presets[preset], cfgF, { note }, 0.8f,
+                                                                  controls, 24000);
+                double cross = 0.0, plainPower = 0.0, studioPower = 0.0;
+                for (std::size_t i = 0; i < plainL.size(); ++i)
+                {
+                    const double p = 0.5 * (static_cast<double>(plainL[i]) + plainR[i]);
+                    const double q = 0.5 * (static_cast<double>(studioL[i]) + studioR[i]);
+                    cross += p * q;
+                    plainPower += p * p;
+                    studioPower += q * q;
+                }
+                const double correlation = cross / std::sqrt(plainPower * studioPower + 1e-300);
+                if (!(correlation > 0.9))
+                    std::printf("preset %zu note %d: studio vs plain microphone correlation %.3f\n",
+                                preset, note, correlation);
+                check(correlation > 0.9, "Mechanism F keeps the microphones' polarity (piezo blend sense unchanged)");
+            }
     }
 
     // 5. Combined B + Lifecycle & Adversarial Input Safety (NaN/Inf, Set before Prepare,

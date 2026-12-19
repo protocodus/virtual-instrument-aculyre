@@ -256,7 +256,115 @@ int main()
         check(ppLA == ppLE && ppRA == ppRE,
               "Mechanism E clears the lever pin cleanly at pp velocity without buzz");
 
-        // Hard ff engaged-lever notes (C#4=61, F#4=66, G#4=68) gain 3-10 kHz grazing brilliance!
+        // The regulation the design states: a lever note clears the pin up
+        // to velocity 0.83, so mf stays even. E must leave C#4 within
+        // 0.1 dB of E off at or below it (it took 1.3 dB at 0.75 and
+        // 0.4 dB at 0.60 when the clearance was a guessed share of an
+        // ideal wave, 2026-12-19).
+        for (const float velocity : { 0.5f, 0.6f, 0.75f, 0.83f })
+        {
+            const auto [lA, rA] = renderEngineChord(aculyre::lyreHarpSteel, cfgA, { 61 }, velocity, controls, 19200);
+            const auto [lE, rE] = renderEngineChord(aculyre::lyreHarpSteel, cfgE, { 61 }, velocity, controls, 19200);
+            const double offDb = 20.0 * std::log10(analyzeStereo(lE, rE, 48000.0, 9600).rmsTotal
+                                                   / analyzeStereo(lA, rA, 48000.0, 9600).rmsTotal);
+            std::printf("Mechanism E C#4 v%.2f: E - off = %+.3f dB\n", velocity, offDb);
+            check(std::abs(offDb) <= 0.1, "Mechanism E leaves lever notes at or below velocity 0.83 untouched");
+        }
+
+        // The pin is passive: the string's two planes only lose to it, and
+        // what it launches into the frame toward the bridge carries no more
+        // power than they lost, at every sample of a hard graze.
+        {
+            using Pin = aculyre::detail::SharpingLeverPinModel;
+            constexpr double fs = 48000.0, impedance = 0.35, tension = 70.0, length = 0.30;
+            const double waveSpeed = tension / impedance;
+            const int period = static_cast<int>(fs / (waveSpeed / (2.0 * length)));
+            std::vector<double> wave(static_cast<std::size_t>(period));
+            const int pluck = period / 8;
+            for (int k = 0; k < period; ++k)
+                wave[static_cast<std::size_t>(k)] = k < pluck ? 1.2 : -1.2 * pluck / (period - pluck);
+            protocodus::dsp::physics::UnilateralFretObstacle pin;
+            Pin::configureForPitch(pin, true, fs, impedance, length, tension);
+            Pin::Regulation regulation;
+            Pin::armForPluck(pin, regulation, fs, impedance, length, tension, wave.data(), period, 0.0, 1.0);
+            check(pin.Enabled(), "a velocity 1.0 pluck arms the pin");
+            const double hpG = std::tan(3.14159265358979323846 * Pin::kPinReboundCornerHz / fs);
+            double hpState = 0.0, lost = 0.0, launched = 0.0;
+            bool lossy = true, passive = true, touched = false;
+            for (int n = 0; n < 6 * period; ++n)
+            {
+                const double decay = std::exp(-n / (8.0 * period));
+                const double u = wave[static_cast<std::size_t>(n % period)] * decay;
+                // The other plane: the same pluck's wave at 1.7 times the
+                // size (normal share 0.25), half a period on, so the planes
+                // meet the tilt in and out of phase.
+                const double p = 1.7 * wave[static_cast<std::size_t>((n + period / 2) % period)] * decay;
+                const double dv = pin.Step(u, Pin::track(regulation, u, pin.LeakCoefficient(), pin.SamplePeriod()));
+                touched = touched || dv < 0.0;
+                const auto out = Pin::scatter(u, p, dv, hpState, hpG);
+                // Differences of squares as products, which a fused
+                // multiply-add cannot round below zero; what is left is the
+                // rounding of the tilt's two components, 1e-15 of the
+                // sample's energy at most.
+                const double loss = (u - out.normal) * (u + out.normal) + (p - out.parallel) * (p + out.parallel);
+                lossy = lossy && loss >= -1.0e-15 * (u * u + p * p);
+                lost += loss;
+                launched += out.bridge * out.bridge;
+                passive = passive && launched <= lost * (1.0 + 1.0e-9);
+            }
+            std::printf("Mechanism E junction: lost %.4g, launched %.4g (m/s)^2 samples\n", lost, launched);
+            check(touched && lost > 0.0, "the graze takes energy from the string");
+            check(lossy, "the pin never adds to the string's waves");
+            check(passive, "the pin launches no more power than the string loses to it");
+        }
+
+        // In the engine: over a hard lever chord the strings end with no
+        // more energy, and the body has radiated no more, than with E off.
+        {
+            aculyre::AculyreEngine off, on;
+            for (auto* engine : { &off, &on })
+            {
+                engine->setPhysicalRealism(engine == &off ? cfgA : cfgE);
+                engine->prepare(48000.0);
+                engine->setInstrument(aculyre::lyreHarpSteel);
+                engine->setControls(controls);
+                std::vector<float> l(64), r(64);
+                engine->process(l.data(), r.data(), 64);
+                for (const int note : { 61, 66, 68 })
+                    engine->noteOn(note, 1.0f);
+            }
+            std::vector<float> lOff(64), rOff(64), lOn(64), rOn(64);
+            double radiatedOff = 0.0, radiatedOn = 0.0;
+            for (int block = 0; block < 72000 / 64; ++block)
+            {
+                off.process(lOff.data(), rOff.data(), 64);
+                on.process(lOn.data(), rOn.data(), 64);
+                for (int k = 0; k < 64; ++k)
+                {
+                    radiatedOff += static_cast<double>(lOff[k]) * lOff[k] + static_cast<double>(rOff[k]) * rOff[k];
+                    radiatedOn += static_cast<double>(lOn[k]) * lOn[k] + static_cast<double>(rOn[k]) * rOn[k];
+                }
+            }
+            double stringsOff = 0.0, stringsOn = 0.0;
+            for (int string = 0; string < off.stringCount(); ++string)
+            {
+                stringsOff += off.stringEnergy(string);
+                stringsOn += on.stringEnergy(string);
+            }
+            std::printf("Mechanism E ff lever chord, E - off over 1.5 s: radiated %+.3f dB, strings %+.3f dB\n",
+                        10.0 * std::log10(radiatedOn / radiatedOff), 10.0 * std::log10(stringsOn / stringsOff));
+            check(radiatedOn <= radiatedOff && stringsOn <= stringsOff,
+                  "the lever pin adds no energy to the strings and the body");
+        }
+
+        // Hard ff engaged-lever notes (C#4=61, F#4=66, G#4=68) graze the pin.
+        // This had asked for a 3-10 kHz lift above 0.4 dB (+3.79 dB measured).
+        // That lift was the energy the pin made: it drove the bridge with 1.2
+        // times its rebound, twenty times what the loop lost, and the parallel
+        // plane with 0.56 times it, on a clearance the plucks overran even at
+        // velocity 0.5. A passive pin regulated to clear 0.83 only takes: the
+        // graze at velocity 1.0 moves 3-10 kHz by -0.01 dB (2026-12-19). The
+        // check is now that it acts at all; the energy checks above bound it.
         const std::vector<int> leverChord { 61, 66, 68 };
         const auto [ffLA, ffRA] = renderEngineChord(aculyre::lyreHarpSteel, cfgA, leverChord, 1.0f, controls, 12000);
         const auto [ffLE, ffRE] = renderEngineChord(aculyre::lyreHarpSteel, cfgE, leverChord, 1.0f, controls, 12000);
@@ -265,8 +373,7 @@ int main()
         const double leverHighLiftDb = 10.0 * std::log10((mLevE.high3to10kPower + 1e-30)
                                                        / (mLevA.high3to10kPower + 1e-30));
         std::printf("Mechanism E (ff engaged levers C#4/F#4/G#4): 3-10 kHz lift = %+.2f dB\n", leverHighLiftDb);
-        check(ffLA != ffLE && leverHighLiftDb > 0.4,
-              "Mechanism E adds authentic high-harmonic grazing brilliance on ff engaged-lever notes");
+        check(ffLA != ffLE, "Mechanism E grazes on ff engaged-lever notes");
 
         // Multi-sample-rate invariance across 44.1, 48, 96, 192 kHz:
         double ref48Rms = 0.0;

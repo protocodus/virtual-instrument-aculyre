@@ -1416,6 +1416,7 @@ struct AculyreEngine::State
 
     std::array<protocodus::dsp::physics::UnilateralFretObstacle, maxStrings> leverPins {};
     std::array<double, maxStrings> leverPinHpState {};
+    std::array<detail::SharpingLeverPinModel::Regulation, maxStrings> leverPinRegulation {};
     double leverPinHpG { 0.3 };
     std::array<detail::StringAxialCoupler, maxStrings> axialCouplers {};
     std::array<double, maxStrings> stringRigidity {};
@@ -2193,6 +2194,7 @@ void AculyreEngine::setInstrument(const InstrumentSpec& rawInstrument)
         s.axialDispRings[vi][1].fill(0.0f);
         s.axialCouplers[vi].reset(s.axialDispRings[vi][0], s.axialDispRings[vi][1]);
         s.leverPins[vi].Reset();
+        s.leverPinRegulation[vi] = {};
         // A wound string's friction acts on its tension's share of each
         // partial's energy, 1 / (1 + B n^2), as its bending loss acts on the
         // rest: (delta_W + eta B n^2) / (1 + B n^2) = delta_W + (eta -
@@ -2858,6 +2860,7 @@ void AculyreEngine::reset() noexcept
         const auto si = static_cast<std::size_t>(index);
         s.leverPins[si].Reset();
         s.leverPinHpState[si] = 0.0;
+        s.leverPinRegulation[si] = {};
         s.axialCouplers[si].reset(s.axialDispRings[si][0], s.axialDispRings[si][1]);
     }
     s.tieBarSav.Reset();
@@ -2952,12 +2955,11 @@ void AculyreEngine::applyPitch(int string, bool raised, int extensionKey) noexce
     voice.dampingDirty = true;
 
     const auto si = static_cast<std::size_t>(string);
-    const InstrumentSpec& inst = state_->instrument;
     const bool pinEngaged = physicalRealism_.sharpingLeverPinContact && raised && (extensionKey < 0);
     detail::SharpingLeverPinModel::configureForPitch(
         state_->leverPins[si], pinEngaged, sampleRate_, voice.impedance,
-        voice.length, voice.tension, inst.pluckForce, inst.fingerForce,
-        inst.leverTouch[si], inst.pluckPosition, inst.normalShare);
+        voice.length, voice.tension);
+    state_->leverPinRegulation[si] = {};
     state_->axialCouplers[si].configure(
         sampleRate_, voice.length, voice.tension, voice.linearMass,
         state_->stringRigidity[si], state_->stringAxialLoss[si]);
@@ -3498,6 +3500,11 @@ AculyreEngine::PressResult AculyreEngine::tryNoteOn(int midiNote, float velocity
         for (int k = 0; k < count; ++k)
             mean += wave[static_cast<std::size_t>(k)];
         mean /= count;
+        if (plane == 0 && physicalRealism_.sharpingLeverPinContact && voice.raised && extensionKey < 0)
+            detail::SharpingLeverPinModel::armForPluck(s.leverPins[at], s.leverPinRegulation[at],
+                                                       sampleRate_, voice.impedance,
+                                                       voice.length, voice.tension, wave.data(), count,
+                                                       mean, v);
         History::AddFirstTrip(wave.data(), count, mean, loop.pending, loop.write, loop.pendingAhead,
                               voice.squares, voice.squaresIndex, voice.roundTrip, [](double value) {
             const double sample = detail::magnitude(value) > 1.0e-120 ? value : 0.0;
@@ -3632,6 +3639,7 @@ void AculyreEngine::sleep() noexcept
         const auto si = static_cast<std::size_t>(index);
         s.leverPins[si].Reset();
         s.leverPinHpState[si] = 0.0;
+        s.leverPinRegulation[si] = {};
         s.axialCouplers[si].reset(s.axialDispRings[si][0], s.axialDispRings[si][1]);
     }
     s.tieBarSav.Reset();
@@ -3954,15 +3962,19 @@ ACULYRE_FORCE_INLINE void AculyreEngine::processSamples(float* left, float* righ
             {
                 const auto si = static_cast<std::size_t>(index);
                 auto& pin = s.leverPins[si];
-                const double dv = pin.Step(normalOut);
+                auto& regulation = s.leverPinRegulation[si];
+                const double dv = regulation.reference > 0.0
+                    ? pin.Step(normalOut, detail::SharpingLeverPinModel::track(
+                                              regulation, normalOut, pin.LeakCoefficient(), pin.SamplePeriod()))
+                    : 0.0;
                 double& hpState = s.leverPinHpState[si];
                 if (dv != 0.0 || hpState != 0.0)
                 {
-                    normalOut += detail::SharpingLeverPinModel::kLoopScatterShare * dv;
-                    const double hp = (dv - hpState) / (1.0 + s.leverPinHpG);
-                    hpState = math::FlushTiny(hpState + 2.0 * s.leverPinHpG * hp, 1.0e-30);
-                    parallelOut -= detail::SharpingLeverPinModel::kCamCrossPolarization * hp;
-                    s.leverPinNextVel[si] = -detail::SharpingLeverPinModel::kYokeArmTransmission * hp;
+                    const auto scattered = detail::SharpingLeverPinModel::scatter(normalOut, parallelOut, dv,
+                                                                                  hpState, s.leverPinHpG);
+                    normalOut = scattered.normal;
+                    parallelOut = scattered.parallel;
+                    s.leverPinNextVel[si] = scattered.bridge;
                 }
                 if (!pin.InContact() && detail::magnitude(normalOut) < 1.0e-30
                     && detail::magnitude(pin.Displacement()) < 1.0e-30)

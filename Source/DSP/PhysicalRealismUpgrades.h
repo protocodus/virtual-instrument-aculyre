@@ -712,24 +712,28 @@ struct ScaledSoundboxAndSlip
 // ============================================================================
 struct SharpingLeverPinModel
 {
-    // [estimate] Normalized velocity (~105/127, f-ff boundary) below which a regulated
-    // 6 mm cylindrical sharping-lever cam ([spec] Camac/Loveland barrel geometry)
-    // clears normal-plane string excursion cleanly (preserving mf scale evenness at
-    // velocity 90), while hard f-ff plucks lightly graze the hard brass lever pin.
+    // [estimate] The regulation: a lever is set so that a pluck clears its
+    // pin up to velocity 0.83 (~105/127, the f-ff boundary), keeping mf
+    // even (velocity 90), while harder plucks lightly graze the hard brass
+    // pin of a 6 mm cylindrical cam ([spec] Camac/Loveland barrel geometry).
     static constexpr double kClearanceVelocityThreshold = 0.83;
-    // [estimate] Fraction of rigid-bridge static half-excursion (0.5 * A_n) reached by
-    // the reflected normal travelling wave after compliant bridge-bar motion and
-    // finite fingertip release slip (~0.68 on 6-8 g spruce-top lyre bridges).
-    static constexpr double kTravelingPeakFactor = 0.68;
-    // [estimate] Passive dissipative loss share (0.06) on the normal string loop
-    // (0 < share <= 1 keeps |v + share*dv| <= |v|), angled cam-barrel specular
-    // cross-polarization sin(2 * 17 deg) = 0.56 coupling 4.5 kHz brass-pin grazing
-    // rebound feed-forward into the parallel string plane ([spec] horizontal
-    // Camac/Loveland cam barrel), and yoke-arm frame transmission (1.2).
+    // The engine's force law, F ~ v^1.4 (AculyreEngine::tryNoteOn): the
+    // excursion the same finger makes at another velocity.
+    static constexpr double kForceVelocityExponent = 1.4;
+    // [estimate] Share of the contact's velocity correction that reaches
+    // the string's loop (0.06); scatter() keeps the loop from ever gaining
+    // from it, so the string only loses to the pin.
     static constexpr double kLoopScatterShare = 0.06;
-    static constexpr double kCamCrossPolarization = 0.56;
+    // [estimate] The cam barrel's face is tilted 17 deg out of the normal
+    // plane ([spec] horizontal Camac/Loveland cam barrel), so the pin pushes
+    // along that tilt: cos 17 deg of the correction in the normal plane,
+    // sin 17 deg in the parallel one. (The 0.56 it had been, sin(2 * 17 deg),
+    // is a specular reflection's turn, launched there as a wave of its own.)
+    static constexpr double kCamTiltCos = 0.95630475596303544; // cos 17 deg
+    static constexpr double kCamTiltSin = 0.29237170472273677; // sin 17 deg
+    // [estimate] The brass pin's grazing rebound corner (4.5 kHz): what the
+    // frame takes through the yoke arm is high-passed there.
     static constexpr double kPinReboundCornerHz = 4500.0;
-    static constexpr double kYokeArmTransmission = 1.2;
     // [estimate] Characteristic Hertzian relaxation bandwidth (9.6 kHz) of string-on-brass
     // lever-pin grazing at shallow reference penetration fraction kRefPenetrationShare = 0.12,
     // exciting upper partials across 3-10 kHz without dulling the fundamental.
@@ -744,62 +748,173 @@ struct SharpingLeverPinModel
     static constexpr double kLeakHz = 12.0;
 
     // [spec] 6 mm cylindrical Camac/Loveland sharping-lever barrel wrap zone:
-    // string wrap deflection at chord delta_wrap = 4.0 mm in front of the pin is
-    // governed by spatial relaxation corner f_wrap = c / (4 * pi * delta_wrap).
+    // the pin meets the string delta = 4.0 mm in front of the lever's stop.
+    // Near a fixed end the string's displacement at delta is the incoming
+    // velocity wave integrated over the 2 delta / c it takes to go there and
+    // back, y = (2 delta / c) u for every wavelength much longer than delta:
+    // the one-pole leaky integral at f_wrap = c / (4 pi delta), whose gain
+    // 1 / (2 pi f_wrap) is that 2 delta / c, is the displacement the pin sees.
     static constexpr double kWrapChordMetres = 4.0e-3;
 
-    static void configureForPitch(protocodus::dsp::physics::UnilateralFretObstacle& obstacle,
-                                  bool engaged,
-                                  double sampleRate,
-                                  double impedance,
-                                  double raisedLengthMetres,
-                                  double tensionNewtons,
-                                  double pluckForceNewtons,
-                                  double fingerForceShare,
-                                  double leverTouch,
-                                  double nominalPluckPos,
-                                  double nominalNormalShare) noexcept
+    static protocodus::dsp::physics::UnilateralFretObstacle::Setup
+    baseSetup(double sampleRate, double impedance, double raisedLengthMetres, double tensionNewtons) noexcept
     {
         namespace math = protocodus::dsp::math;
         protocodus::dsp::physics::UnilateralFretObstacle::Setup setup {};
         setup.sampleRate = sampleRate;
         setup.characteristicImpedance = impedance;
         setup.huntCrossley = kHuntCrossley;
+        setup.clearanceMeters = 0.0;
+        setup.leakHz = kLeakHz;
+        if (!(raisedLengthMetres > 1.0e-3) || !(tensionNewtons > 1.0) || !(impedance > 1.0e-6)
+            || !(sampleRate > 1.0))
+            return setup;
+        const double waveSpeed = tensionNewtons / impedance;
+        setup.leakHz = math::Clamp(waveSpeed / (4.0 * math::kPi * kWrapChordMetres), 250.0, 0.20 * sampleRate);
+        return setup;
+    }
 
-        if (!engaged || !(raisedLengthMetres > 1.0e-3) || !(tensionNewtons > 1.0) || !(impedance > 1.0e-6))
-        {
+    // On a pitch change: the wrap geometry of the stopped string, and no
+    // contact until a pluck sets how close the pin stands to it.
+    static void configureForPitch(protocodus::dsp::physics::UnilateralFretObstacle& obstacle,
+                                  bool engaged,
+                                  double sampleRate,
+                                  double impedance,
+                                  double raisedLengthMetres,
+                                  double tensionNewtons) noexcept
+    {
+        auto setup = baseSetup(sampleRate, impedance, raisedLengthMetres, tensionNewtons);
+        if (!engaged)
             setup.leakHz = kLeakHz;
-            setup.clearanceMeters = 0.0;
-            obstacle.Prepare(setup);
+        obstacle.Prepare(setup);
+    }
+
+    // Where the pin stands for the current pluck, in the displacement the
+    // pin meets (the wrap integral above). `reference` is zero while the pin
+    // is not armed: no pluck above the threshold since the pitch was set.
+    struct Regulation
+    {
+        double reference { 0.0 }; // the released wave's largest excursion
+        double free { 0.0 };      // the excursion the pin meets, contact aside
+        double largest { 0.0 };   // the largest of it since the pluck
+    };
+
+    // At a pluck of a raised string. The regulation is stated in the
+    // player's terms, velocity, and what scatters from pluck to pluck (the
+    // force's draw, the angle, the place) is the finger's: the same finger
+    // at the threshold velocity makes (v_th / v)^1.4 of this pluck's
+    // excursion and just clears, so that is where the pin stands, and the
+    // graze depth is the rest. At or below the threshold the pin is not
+    // armed and the note is bit-identical with the mechanism off.
+    //
+    // The excursion: the obstacle is stepped on the bridge end's outgoing
+    // wave, which is the wave arriving at the lever half a round trip
+    // earlier and without half the loop's loss (a fraction of a dB below
+    // 5 kHz), so its timing moves by that half trip and its size does not.
+    // The pluck's released wave, integrated as the pin sees it, is the
+    // first trip's excursion exactly. From the second trip the stiff
+    // string's dispersion sharpens the wave's corners into precursors that
+    // reach 1.1 to 1.5 times as far (steel C#3 to C#5, velocity 0.85 to 1,
+    // 2026-12-19), which only
+    // the loop's own filters know, so track() keeps the largest excursion
+    // met since the pluck and the pin stands back to the threshold's share
+    // of that. Until a larger one arrives the pin stands where the first
+    // trip put it, so it meets the first trip's peak by (1 - (v_th/v)^1.4)
+    // where a pin set for the whole ring would meet only the precursors.
+    // 2026-12-19: the clearance had been a guessed 0.68 of an ideal
+    // triangle's wave at the nominal place and force, which the real
+    // releases overran 1.9 to 3.6 times at velocity 0.83 and up to 1.7
+    // times at 0.5.
+    static void armForPluck(protocodus::dsp::physics::UnilateralFretObstacle& obstacle,
+                            Regulation& regulation,
+                            double sampleRate,
+                            double impedance,
+                            double raisedLengthMetres,
+                            double tensionNewtons,
+                            const double* wave,
+                            int count,
+                            double mean,
+                            double velocity) noexcept
+    {
+        namespace math = protocodus::dsp::math;
+        auto setup = baseSetup(sampleRate, impedance, raisedLengthMetres, tensionNewtons);
+        double peak = 0.0;
+        if (wave != nullptr && count > 0 && math::IsFinite(velocity) && velocity > kClearanceVelocityThreshold
+            && setup.leakHz > kLeakHz)
+        {
+            const double dt = 1.0 / sampleRate;
+            const double leak = math::Exp(-math::kTwoPi * setup.leakHz * dt);
+            double y = 0.0;
+            // The first trip from rest, then once more from where it left
+            // the pin: the periodic wave's own excursion.
+            for (int pass = 0; pass < 2; ++pass)
+                for (int k = 0; k < count; ++k)
+                {
+                    y = y * leak + (wave[k] - mean) * dt;
+                    peak = math::Max(peak, y);
+                }
+        }
+        if (!(peak > 0.0) || !math::IsFinite(peak))
+        {
+            regulation.reference = 0.0;
+            regulation.largest = 0.0;
+            obstacle.UpdateParameters(setup);
             return;
         }
-
-        const double waveSpeed = tensionNewtons / impedance;
-        const double wrapLeakHz = math::Clamp(
-            waveSpeed / (4.0 * math::kPi * kWrapChordMetres), 250.0, 0.20 * sampleRate);
-        setup.leakHz = wrapLeakHz;
-
-        const double pos = math::Clamp(nominalPluckPos, 0.05, 0.50);
-        const double share = math::Clamp(nominalNormalShare, 0.05, 0.90);
-        const double touch = leverTouch > 0.0 ? leverTouch : 0.35;
-        const double refForce = pluckForceNewtons * fingerForceShare * touch
-                              * math::Pow(kClearanceVelocityThreshold, 1.4);
-        const double pluckDist = math::Max(pos * raisedLengthMetres, 1.0e-3);
-        const double refApex = refForce * pos * (1.0 - pos) * raisedLengthMetres
-                             / tensionNewtons * math::Sqrt(share);
-        const double refWaveVel = kTravelingPeakFactor * 0.5 * waveSpeed * refApex / pluckDist;
-        const double omegaWrap = math::kTwoPi * wrapLeakHz;
-        const double t1 = pluckDist / math::Max(waveSpeed, 1.0);
-        const double waveClearance = (refWaveVel / omegaWrap) * (1.0 - math::Exp(-omegaWrap * t1));
-        const double clearance = math::Clamp(waveClearance, 1.0e-6, 1.5e-3);
-        const double stiffness = math::Clamp(
+        const double clearance = peak * math::Pow(kClearanceVelocityThreshold / velocity, kForceVelocityExponent);
+        setup.clearanceMeters = clearance;
+        setup.stiffness = math::Clamp(
             2.0 * math::kTwoPi * kContactBandwidthHz * impedance / (kRefPenetrationShare * clearance),
             1.6e6, 5.0e9);
-
-        setup.clearanceMeters = clearance;
-        setup.stiffness = stiffness;
         setup.grazeMeters = math::Max(1.0e-7, kGrazeShare * clearance);
-        obstacle.Prepare(setup);
+        obstacle.UpdateParameters(setup);
+        regulation.reference = peak;
+        regulation.largest = peak;
+    }
+
+    // Each sample of an armed pin, before Step(): the excursion the wave u
+    // brings, and the clearance's scale on the armed one.
+    static double track(Regulation& regulation, double u, double leak, double dt) noexcept
+    {
+        regulation.free = protocodus::dsp::math::FlushTiny(regulation.free * leak + u * dt, 1.0e-30);
+        if (regulation.free > regulation.largest)
+            regulation.largest = regulation.free;
+        return regulation.largest / regulation.reference;
+    }
+
+    struct Scattered
+    {
+        double normal;   // the normal plane's wave after the pin
+        double parallel; // the parallel plane's wave after the pin
+        double bridge;   // launched through the yoke arm toward the bridge
+    };
+
+    // The pin as a lossy junction on the string's two planes. It pushes
+    // along the cam's tilt t, so it changes only the waves' component
+    // along it, q = t . (u, p), by share * dv, and never lets |q| grow:
+    // the string loses q^2 - q'^2 per unit impedance and keeps the rest of
+    // its energy exactly. The power it took is what the frame can have: its
+    // amplitude sqrt(q^2 - q'^2), high-passed at the pin's rebound corner (a
+    // one-pole whose gain never exceeds one, so from rest it passes at most
+    // the energy it is given, sample by sample), goes through the yoke arm
+    // toward the bridge. One gain, the loop share, sets both; what is not
+    // launched is the Hunt-Crossley heat.
+    static Scattered scatter(double u, double p, double dv, double& hpState, double hpG) noexcept
+    {
+        namespace math = protocodus::dsp::math;
+        const double q = kCamTiltCos * u + kCamTiltSin * p;
+        double change = kLoopScatterShare * dv;
+        if (!(math::Abs(q + change) <= math::Abs(q)))
+            change = 0.0;
+        const double after = q + change;
+        // As a product, (q - q')(q + q') is exactly zero or of the sign of q
+        // twice over, where q^2 - q'^2 could round below zero once the
+        // compiler fuses it.
+        const double loss = (q - after) * (q + after);
+        const double amplitude = loss > 0.0 ? math::Sqrt(loss) : 0.0;
+        const double hp = (amplitude - hpState) / (1.0 + hpG);
+        hpState = math::FlushTiny(hpState + 2.0 * hpG * hp, 1.0e-30);
+        return { u + kCamTiltCos * change, p + kCamTiltSin * change, hp };
     }
 };
 

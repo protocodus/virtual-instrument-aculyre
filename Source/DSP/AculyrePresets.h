@@ -270,15 +270,22 @@ constexpr BodySpec gutLyreBody {
 inline constexpr InstrumentSpec lyreHarpSteel {
     "Lyre Harp", steelWire, 27, detail::lyreHarpSteel, detail::lyreHarpBody,
     Technique::Finger, 0.27, 0.25, 2.0, 0.35, 2.182, 0.784357012, 0.8 * 2.429 / 2.182,
-    // leverTouch (27-string scaled soundbox even-scale voicing)
-    {{ 0.0, 0.6052, 0.6034, 0.0, 0.6935, 0.2876, 0.4072, 0.0, 0.2979, 0.3548, 0.0, 0.1832, 0.3453, 0.3118, 0.0, 0.5547, 0.3251, 0.0, 0.2223, 0.2143, 0.3934, 0.0, 0.3178, 0.2257, 0.0, 0.3862, 0.2709 }}
+    // leverTouch (27-string scaled soundbox even-scale voicing). 1.0.1: the
+    // lever pin (mechanism E) no longer touches a velocity-90 note, and its
+    // drive into the bridge no longer adds what the string never lost, so
+    // A#5 and D#6 fell 1.77 and 1.04 dB under the line; their touches come up
+    // by that much (0.3934 to 0.4824, 0.2257 to 0.2544).
+    {{ 0.0, 0.6052, 0.6034, 0.0, 0.6935, 0.2876, 0.4072, 0.0, 0.2979, 0.3548, 0.0, 0.1832, 0.3453, 0.3118, 0.0, 0.5547, 0.3251, 0.0, 0.2223, 0.2143, 0.4824, 0.0, 0.3178, 0.2544, 0.0, 0.3862, 0.2709 }}
 };
 
 inline constexpr InstrumentSpec lyreHarpNylon {
     "Nylon Lyre Harp", nylonMonofilament, 27, detail::lyreHarpNylon, detail::lyreHarpBody,
     Technique::Finger, 0.27, 0.25, 2.0, 0.35, 2.459, 0.891632624, 0.8 * 2.582 / 2.459,
-    // leverTouch (27-string scaled soundbox even-scale voicing)
-    {{ 0.0, 0.5619, 0.5826, 0.0, 0.7648, 0.2915, 0.4367, 0.0, 0.3116, 0.3400, 0.0, 0.1696, 0.3368, 0.3222, 0.0, 0.5932, 0.3249, 0.0, 0.2119, 0.1972, 0.4201, 0.0, 0.2919, 0.2169, 0.0, 0.3681, 0.2497 }}
+    // leverTouch (27-string scaled soundbox even-scale voicing). 1.0.1, as the
+    // steel harp's: G#4 stood 0.99 dB and F#5 1.09 dB over the line and A#5
+    // 1.45 dB under it once the pin stopped touching a velocity-90 note
+    // (0.3368 to 0.3005, 0.2119 to 0.1869, 0.4201 to 0.4964).
+    {{ 0.0, 0.5619, 0.5826, 0.0, 0.7648, 0.2915, 0.4367, 0.0, 0.3116, 0.3400, 0.0, 0.1696, 0.3005, 0.3222, 0.0, 0.5932, 0.3249, 0.0, 0.1869, 0.1972, 0.4964, 0.0, 0.2919, 0.2169, 0.0, 0.3681, 0.2497 }}
 };
 
 inline constexpr InstrumentSpec gutLyre {

@@ -124,6 +124,8 @@ void Performer::setPhysicalRealism(const PhysicalRealismConfig& config)
         engine->setPhysicalRealism(config);
         engine->setControls(controls_);
         engine->setSustain(sustain_);
+        // Redesigning the instrument resets the engine's hand with it.
+        engine->setDamp(isDampActive());
     }
 }
 

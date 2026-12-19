@@ -226,6 +226,26 @@ int main()
     const double openAfter = renderRms(120);
     check(!performer->isDampActive() && openAfter > sustainedRms * 0.25, "releasing G#-1 lifted the hand on lyre");
 
+    // A held G#-1 outlives a physical-realism toggle, which redesigns every
+    // instrument, as the held pedal already did: a key held on a damped
+    // lyre stays choked rather than ringing under the hand.
+    performer->reset();
+    performer->noteOn(aculyre::Performer::keyswitchDamp, 0.8f);
+    performer->setPhysicalRealism(aculyre::PhysicalRealismConfig::baseline());
+    performer->noteOn(64, 0.8f);
+    renderRms(120);
+    const double dampedAcrossToggle = renderRms(40);
+    performer->noteOff(64);
+    performer->noteOff(aculyre::Performer::keyswitchDamp);
+    performer->reset();
+    performer->noteOn(64, 0.8f);
+    renderRms(120);
+    const double heldOpen = renderRms(40);
+    performer->noteOff(64);
+    check(performer->isDampActive() == false && dampedAcrossToggle < heldOpen * 0.05,
+          "G#-1 held across a physical-realism toggle keeps the strings damped");
+    performer->setPhysicalRealism(aculyre::PhysicalRealismConfig::allEnabled());
+
     performer->process(left.data(), right.data(), 0);
     return failures ? 1 : 0;
 }
